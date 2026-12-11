@@ -1,0 +1,968 @@
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::f64::consts::TAU;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+static REG_LOCK: Mutex<()> = Mutex::new(());
+
+use o3crust::gui::{ParamGestureBridge, ParamHost, ParamMeta};
+use o3crust::imgui::ImmediateGuiEngine;
+use o3crust::imgui::graph_widgets::PlotTransform;
+use o3crust::imgui::layout::Rect;
+use o3crust::imgui::widgets::{EditorKey, InputState};
+use o3crust::prelude::*;
+use o3eq::EqPlugin;
+use o3eq::editor::EqEditor;
+use o3eq::params::{BandField, band_param, eq_param_infos};
+
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+struct Counting;
+
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        let _ = ALLOCATIONS.try_with(|c| c.set(c.get() + 1));
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+
+fn allocations_during<T>(body: impl FnOnce() -> T) -> (T, usize) {
+    ALLOCATIONS.with(|c| c.set(0));
+    let value = body();
+    (value, ALLOCATIONS.with(|c| c.get()))
+}
+
+fn preview_path(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("phase-previews")
+        .join(name)
+}
+
+fn write_argb_png(path: &Path, width: u32, height: u32, fb: &[u32]) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFF_u32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        let start = out.len();
+        out.extend_from_slice(tag);
+        out.extend_from_slice(payload);
+        let crc = crc32(&out[start..]);
+        out.extend_from_slice(&crc.to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity((height as usize) * (1 + width as usize * 4));
+    for y in 0..height as usize {
+        raw.push(0);
+        for x in 0..width as usize {
+            let p = fb[y * width as usize + x];
+            raw.push(((p >> 16) & 0xFF) as u8);
+            raw.push(((p >> 8) & 0xFF) as u8);
+            raw.push((p & 0xFF) as u8);
+            raw.push(((p >> 24) & 0xFF) as u8);
+        }
+    }
+
+    let mut zlib = Vec::with_capacity(raw.len() + 64);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let mut pos = 0;
+    while pos < raw.len() {
+        let chunk_len = (raw.len() - pos).min(65_535);
+        let is_final = pos + chunk_len == raw.len();
+        zlib.push(if is_final { 1 } else { 0 });
+        zlib.extend_from_slice(&(chunk_len as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(chunk_len as u16)).to_le_bytes());
+        zlib.extend_from_slice(&raw[pos..pos + chunk_len]);
+        pos += chunk_len;
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.push(8);
+    ihdr.push(6);
+    ihdr.push(0);
+    ihdr.push(0);
+    ihdr.push(0);
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    std::fs::write(path, png).expect("write preview png");
+}
+
+fn plot_transform_900x520() -> PlotTransform {
+    let cfg = EqEditor::plot_config();
+    let plot_rect = EqEditor::plot_rect_for(900.0, 520.0);
+    let inner_rect = Rect::new(
+        plot_rect.x + cfg.padding_left,
+        plot_rect.y + cfg.padding_top,
+        plot_rect.w - cfg.padding_left - cfg.padding_right,
+        plot_rect.h - cfg.padding_top - cfg.padding_bottom,
+    );
+    PlotTransform {
+        inner_rect,
+        min_freq: cfg.min_freq_hz,
+        max_freq: cfg.max_freq_hz,
+        min_db: cfg.min_db,
+        max_db: cfg.max_db,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum GestureEvent {
+    Begin(usize),
+    Perform(usize, f32),
+    End(usize),
+}
+
+struct RecordingHost {
+    inner: Arc<ParamGestureBridge>,
+    log: Mutex<Vec<GestureEvent>>,
+}
+
+impl RecordingHost {
+    fn new(inner: Arc<ParamGestureBridge>) -> Self {
+        Self {
+            inner,
+            log: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn events(&self) -> Vec<GestureEvent> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+impl ParamHost for RecordingHost {
+    fn get_normalized(&self, index: usize) -> f32 {
+        self.inner.get_normalized(index)
+    }
+
+    fn begin_edit(&self, index: usize) {
+        self.log.lock().unwrap().push(GestureEvent::Begin(index));
+        self.inner.begin_edit(index);
+    }
+
+    fn perform_edit(&self, index: usize, normalized: f32) {
+        self.log
+            .lock()
+            .unwrap()
+            .push(GestureEvent::Perform(index, normalized));
+        self.inner.perform_edit(index, normalized);
+    }
+
+    fn end_edit(&self, index: usize) {
+        self.log.lock().unwrap().push(GestureEvent::End(index));
+        self.inner.end_edit(index);
+    }
+
+    fn flush_gesture(&self) {
+        self.inner.flush_gesture();
+    }
+
+    fn latency_samples(&self) -> u32 {
+        self.inner.latency_samples()
+    }
+
+    fn request_resize(&self, width: u32, height: u32) -> bool {
+        self.inner.request_resize(width, height)
+    }
+
+    fn param_count(&self) -> usize {
+        self.inner.param_count()
+    }
+
+    fn param_meta(&self, index: usize) -> Option<ParamMeta> {
+        self.inner.param_meta(index)
+    }
+
+    fn normalized_to_plain(&self, index: usize, normalized: f32) -> f32 {
+        self.inner.normalized_to_plain(index, normalized)
+    }
+
+    fn plain_to_normalized(&self, index: usize, plain: f32) -> f32 {
+        self.inner.plain_to_normalized(index, plain)
+    }
+
+    fn get_plain(&self, index: usize) -> f32 {
+        self.inner.get_plain(index)
+    }
+
+    fn format_normalized(&self, index: usize, normalized: f32) -> String {
+        self.inner.format_normalized(index, normalized)
+    }
+
+    fn parse_to_normalized(&self, index: usize, text: &str) -> Option<f32> {
+        self.inner.parse_to_normalized(index, text)
+    }
+}
+
+#[test]
+fn editor_draws_plot_meter_and_handles_and_exports_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 512;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(SR, BLOCK);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        // Band 0: LowCut 60 Hz
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 3.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 60.0)
+            .unwrap();
+        p.set_plain(band_param(0, BandField::Slope), 24.0).unwrap();
+        // Band 1: Bell 250 Hz -4.5 dB
+        p.set_plain(band_param(1, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(1, BandField::Frequency), 250.0)
+            .unwrap();
+        p.set_plain(band_param(1, BandField::Gain), -4.5).unwrap();
+        p.set_plain(band_param(1, BandField::Q), 1.4).unwrap();
+        // Band 2: Bell 1 kHz +6 dB
+        p.set_plain(band_param(2, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(2, BandField::Frequency), 1_000.0)
+            .unwrap();
+        p.set_plain(band_param(2, BandField::Gain), 6.0).unwrap();
+        p.set_plain(band_param(2, BandField::Q), 1.2).unwrap();
+        // Band 3: HighShelf 6 kHz +3.5 dB
+        p.set_plain(band_param(3, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(3, BandField::Shape), 2.0).unwrap();
+        p.set_plain(band_param(3, BandField::Frequency), 6_000.0)
+            .unwrap();
+        p.set_plain(band_param(3, BandField::Gain), 3.5).unwrap();
+    }
+
+    // Run 8 blocks of multi-tone audio so spectrum, curve, and meter snapshots are populated
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+    for b in 0..8 {
+        for i in 0..BLOCK {
+            let n = (b * BLOCK + i) as f64;
+            let s = 0.25 * (TAU * 250.0 * n / SR).sin()
+                + 0.35 * (TAU * 1_000.0 * n / SR).sin()
+                + 0.20 * (TAU * 5_500.0 * n / SR).sin();
+            in_l[i] = s as f32;
+            in_r[i] = (s * 0.8) as f32;
+        }
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+    }
+
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    // Click Band 2 handle (1 kHz, +6 dB) to also show its readout cleanly in the preview
+    let xf = plot_transform_900x520();
+    let hx = xf.freq_to_x(1_000.0);
+    let hy = xf.db_to_y(6.0);
+    engine.render_frame(
+        InputState {
+            mouse_x: hx,
+            mouse_y: hy,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: hx,
+            mouse_y: hy,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+
+    let bg = engine.ctx.theme.background.to_argb_u32();
+    let fb = engine.framebuffer();
+
+    // 1. Plot interior has non-background pixels (curve + spectrum + grid)
+    let plot_non_bg = (xf.inner_rect.y as usize..xf.inner_rect.bottom() as usize)
+        .flat_map(|y| {
+            (xf.inner_rect.x as usize..xf.inner_rect.right() as usize).map(move |x| fb[y * 900 + x])
+        })
+        .filter(|&px| px != bg)
+        .count();
+    assert!(plot_non_bg > 1_000, "plot interior should render pixels");
+
+    // 2. Meter strip has non-background pixels
+    let meter_rect = EqEditor::meter_rect_for(900.0, 520.0);
+    let meter_non_bg = (meter_rect.y as usize..meter_rect.bottom() as usize)
+        .flat_map(|y| (meter_rect.x as usize..meter_rect.right() as usize).map(move |x| fb[y * 900 + x]))
+        .filter(|&px| px != bg)
+        .count();
+    assert!(meter_non_bg > 200, "meter strip should render pixels");
+
+    // 3. Handle region at (1 kHz, +6 dB) has non-background pixels
+    let hx_u = hx.round() as usize;
+    let hy_u = hy.round() as usize;
+    let handle_non_bg = (hy_u.saturating_sub(6)..=hy_u + 6)
+        .flat_map(|y| (hx_u.saturating_sub(6)..=hx_u + 6).map(move |x| fb[y * 900 + x]))
+        .filter(|&px| px != bg)
+        .count();
+    assert!(handle_non_bg > 16, "handle region should render pixels");
+
+    let path = preview_path("phase6_editor_preview.png");
+    write_argb_png(&path, 900, 520, fb);
+    let size = std::fs::metadata(&path).expect("preview metadata").len();
+    println!("PHASE6_PREVIEW path={} bytes={size}", path.display());
+    assert!(size > 0);
+}
+
+#[test]
+fn handle_drag_brackets_gestures_in_order() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 1_000.0)
+            .unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 3.0).unwrap();
+        p.set_plain(band_param(1, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(1, BandField::Frequency), 200.0)
+            .unwrap();
+        p.set_plain(band_param(1, BandField::Gain), -2.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let host = RecordingHost::new(bridge);
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    let xf = plot_transform_900x520();
+    let start_x = xf.freq_to_x(1_000.0);
+    let start_y = xf.db_to_y(3.0);
+    let end_x = xf.freq_to_x(2_000.0);
+
+    // Prime frame
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, &host));
+    // Press
+    engine.render_frame(
+        InputState {
+            mouse_x: start_x,
+            mouse_y: start_y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, &host),
+    );
+    // Drag to 2 kHz
+    engine.render_frame(
+        InputState {
+            mouse_x: end_x,
+            mouse_y: start_y,
+            mouse_down: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, &host),
+    );
+    // Release
+    engine.render_frame(
+        InputState {
+            mouse_x: end_x,
+            mouse_y: start_y,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, &host),
+    );
+
+    let freq0 = band_param(0, BandField::Frequency);
+    let events = host.events();
+    let freq_events: Vec<&GestureEvent> = events
+        .iter()
+        .filter(|e| matches!(e, GestureEvent::Begin(i) | GestureEvent::Perform(i, _) | GestureEvent::End(i) if *i == freq0))
+        .collect();
+
+    let begin_count = freq_events
+        .iter()
+        .filter(|e| matches!(e, GestureEvent::Begin(_)))
+        .count();
+    let perform_count = freq_events
+        .iter()
+        .filter(|e| matches!(e, GestureEvent::Perform(_, _)))
+        .count();
+    let end_count = freq_events
+        .iter()
+        .filter(|e| matches!(e, GestureEvent::End(_)))
+        .count();
+
+    assert_eq!(begin_count, 1, "expected 1 Begin(freq0), events={events:?}");
+    assert!(perform_count >= 1, "expected >= 1 Perform(freq0), events={events:?}");
+    assert_eq!(end_count, 1, "expected 1 End(freq0), events={events:?}");
+    assert!(matches!(freq_events.first(), Some(GestureEvent::Begin(_))));
+    assert!(matches!(freq_events.last(), Some(GestureEvent::End(_))));
+
+    let moved_freq = adapter.plugin().params().get_plain(freq0).unwrap();
+    assert!(
+        (moved_freq - 2_000.0).abs() < 120.0,
+        "expected band 0 frequency near 2000 Hz after drag, got {moved_freq}"
+    );
+}
+
+#[test]
+fn spectrum_feed_changes_plot_pixels() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let feed = Arc::clone(adapter.plugin().spectrum_feed());
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    // Frame 1: empty/silent feed
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    let empty_fb = engine.framebuffer().to_vec();
+
+    // Publish a -10 dB peak at 1 kHz bin
+    let freqs = adapter.plugin().curve_freqs();
+    let peak_bin = freqs
+        .iter()
+        .enumerate()
+        .min_by(|a, b| (a.1 - 1_000.0).abs().total_cmp(&(b.1 - 1_000.0).abs()))
+        .unwrap()
+        .0;
+    let mut bins = [-144.0_f32; 128];
+    for (i, slot) in bins.iter_mut().enumerate() {
+        let d = (i as isize - peak_bin as isize).abs() as f32;
+        *slot = (-10.0 - d * 10.0).max(-144.0);
+    }
+    feed.publish(&bins);
+
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    let active_fb = engine.framebuffer();
+
+    let xf = plot_transform_900x520();
+    let col_x = xf.freq_to_x(freqs[peak_bin]).round() as usize;
+    let changed_in_col = (xf.inner_rect.y as usize..xf.inner_rect.bottom() as usize)
+        .filter(|&y| empty_fb[y * 900 + col_x] != active_fb[y * 900 + col_x])
+        .count();
+    assert!(
+        changed_in_col > 10,
+        "expected spectrum peak at 1 kHz column {col_x} to change pixels, changed={changed_in_col}"
+    );
+}
+
+#[test]
+fn steady_state_frames_do_not_grow_allocations() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    // Warm up 2 frames so ImContext internal buffers reach steady state
+    for _ in 0..2 {
+        engine.render_frame(InputState::default(), |ui| {
+            editor.draw_imgui(ui, bridge.as_ref())
+        });
+    }
+
+    // Frame 3: steady-state baseline
+    let ((), allocs_frame2) = allocations_during(|| {
+        engine.render_frame(InputState::default(), |ui| {
+            editor.draw_imgui(ui, bridge.as_ref())
+        });
+    });
+
+    // Frame 4: must equal frame 3 and not exceed it
+    let ((), allocs_frame3) = allocations_during(|| {
+        engine.render_frame(InputState::default(), |ui| {
+            editor.draw_imgui(ui, bridge.as_ref())
+        });
+    });
+
+    println!("PHASE6_STEADY_STATE allocs_frame2={allocs_frame2} allocs_frame3={allocs_frame3}");
+    assert_eq!(allocs_frame3, allocs_frame2);
+    assert!(allocs_frame3 <= allocs_frame2);
+}
+
+#[test]
+fn phase5_steady_state_frames_with_selected_band_do_not_grow_allocations() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 1_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 6.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    let xf = plot_transform_900x520();
+    let hx = xf.freq_to_x(1_000.0);
+    let hy = xf.db_to_y(6.0);
+    // Select band 0
+    engine.render_frame(
+        InputState {
+            mouse_x: hx,
+            mouse_y: hy,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: hx,
+            mouse_y: hy,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+
+    // Warm up
+    for _ in 0..2 {
+        engine.render_frame(InputState::default(), |ui| {
+            editor.draw_imgui(ui, bridge.as_ref())
+        });
+    }
+
+    let ((), allocs_f3) = allocations_during(|| {
+        engine.render_frame(InputState::default(), |ui| {
+            editor.draw_imgui(ui, bridge.as_ref())
+        });
+    });
+    let ((), allocs_f4) = allocations_during(|| {
+        engine.render_frame(InputState::default(), |ui| {
+            editor.draw_imgui(ui, bridge.as_ref())
+        });
+    });
+    println!("PHASE5_SELECTED_STEADY_STATE f3={allocs_f3} f4={allocs_f4}");
+    assert_eq!(allocs_f4, allocs_f3);
+}
+
+#[test]
+fn phase5_add_and_remove_band_toggles_slots_with_fixed_param_count() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let initial_param_count = eq_param_infos().len();
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    // Prime frame
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+
+    // Click "+ Add" button in sidebar top-right
+    let sidebar = EqEditor::sidebar_rect_for(900.0, 520.0);
+    let add_x = sidebar.right() - 27.0;
+    let add_y = sidebar.y + 13.0;
+    engine.render_frame(
+        InputState {
+            mouse_x: add_x,
+            mouse_y: add_y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: add_x,
+            mouse_y: add_y,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(1.0)
+    );
+    assert_eq!(eq_param_infos().len(), initial_param_count);
+
+    // Click "X" remove button on row 0
+    let rm_x = sidebar.right() - 15.0;
+    let rm_y = sidebar.y + 36.0;
+    engine.render_frame(
+        InputState {
+            mouse_x: rm_x,
+            mouse_y: rm_y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: rm_x,
+            mouse_y: rm_y,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(0.0)
+    );
+    assert_eq!(eq_param_infos().len(), initial_param_count);
+}
+
+#[test]
+fn phase5_spectrum_grab_places_band_at_clicked_frequency() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+
+    let xf = plot_transform_900x520();
+    let click_x = xf.freq_to_x(2_000.0);
+    let click_y = xf.db_to_y(6.0);
+
+    engine.render_frame(
+        InputState {
+            mouse_x: click_x,
+            mouse_y: click_y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: click_x,
+            mouse_y: click_y,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(1.0)
+    );
+    let placed_freq = adapter
+        .plugin()
+        .params()
+        .get_plain(band_param(0, BandField::Frequency))
+        .unwrap();
+    let placed_gain = adapter
+        .plugin()
+        .params()
+        .get_plain(band_param(0, BandField::Gain))
+        .unwrap();
+    println!("PHASE5_SPECTRUM_GRAB placed_freq={placed_freq:.1}Hz placed_gain={placed_gain:+.2}dB");
+    assert!((placed_freq - 2_000.0).abs() < 100.0);
+    assert!((placed_gain - 6.0).abs() < 1.0);
+}
+
+fn click_at(
+    engine: &mut ImmediateGuiEngine,
+    editor: &mut dyn o3crust::gui::PluginEditor,
+    host: &dyn ParamHost,
+    x: f32,
+    y: f32,
+) {
+    engine.render_frame(
+        InputState {
+            mouse_x: x,
+            mouse_y: y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, host),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: x,
+            mouse_y: y,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, host),
+    );
+}
+
+#[test]
+fn phase6_editor_undo_redo_and_ab_round_trip() {
+    use o3crust::history::AbSlot;
+
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    // Export empty initial state PNG
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    write_argb_png(&preview_path("phase6_final_empty.png"), 900, 520, engine.framebuffer());
+
+    // Add band 0 via "+ Add" button -> recorded in undo history
+    let sidebar = EqEditor::sidebar_rect_for(900.0, 520.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), sidebar.right() - 27.0, sidebar.y + 13.0);
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(1.0)
+    );
+
+    // Click Undo button (x=218..258, y=6..28) -> band 0 reverts to disabled
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 238.0, 17.0);
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(0.0)
+    );
+
+    // Click Redo button (x=262..302, y=6..28) -> band 0 restored to enabled
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 282.0, 17.0);
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(1.0)
+    );
+
+    // Keyboard Undo/Redo shortcut check
+    engine.render_frame(
+        InputState {
+            keys_pressed: vec![EditorKey::Undo],
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(0.0)
+    );
+    engine.render_frame(
+        InputState {
+            keys_pressed: vec![EditorKey::Redo],
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
+        Some(1.0)
+    );
+
+    // A/B toggle: set Slot A frequency = 500 Hz, toggle to B, set 4000 Hz, toggle back to A
+    adapter
+        .plugin()
+        .params()
+        .set_plain(band_param(0, BandField::Frequency), 500.0)
+        .unwrap();
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 327.0, 17.0);
+    assert_eq!(
+        adapter.plugin().shared_state().lock().unwrap().history().active_slot(),
+        AbSlot::B
+    );
+    adapter
+        .plugin()
+        .params()
+        .set_plain(band_param(0, BandField::Frequency), 4_000.0)
+        .unwrap();
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 327.0, 17.0);
+    assert_eq!(
+        adapter.plugin().shared_state().lock().unwrap().history().active_slot(),
+        AbSlot::A
+    );
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(0, BandField::Frequency)),
+        Some(500.0)
+    );
+}
+
+#[test]
+fn phase6_editor_preset_capture_and_apply_round_trip_and_export_previews() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        // Band 0: LowCut 60 Hz
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 3.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 60.0).unwrap();
+        p.set_plain(band_param(0, BandField::Slope), 24.0).unwrap();
+        // Band 1: Bell 250 Hz -5 dB
+        p.set_plain(band_param(1, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(1, BandField::Frequency), 250.0).unwrap();
+        p.set_plain(band_param(1, BandField::Gain), -5.0).unwrap();
+        p.set_plain(band_param(1, BandField::Q), 1.4).unwrap();
+        // Band 2: Dynamic Linear Bell 1 kHz +7 dB
+        p.set_plain(band_param(2, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(2, BandField::Frequency), 1_000.0).unwrap();
+        p.set_plain(band_param(2, BandField::Gain), 7.0).unwrap();
+        p.set_plain(band_param(2, BandField::Q), 1.2).unwrap();
+        p.set_plain(band_param(2, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(2, BandField::DynThresholdDb), -24.0).unwrap();
+        p.set_plain(band_param(2, BandField::Phase), 1.0).unwrap();
+        // Band 3: HighShelf 6 kHz +4 dB
+        p.set_plain(band_param(3, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(3, BandField::Shape), 2.0).unwrap();
+        p.set_plain(band_param(3, BandField::Frequency), 6_000.0).unwrap();
+        p.set_plain(band_param(3, BandField::Gain), 4.0).unwrap();
+    }
+
+    // Run audio blocks so spectrum, curve, and meter snapshots are populated
+    const BLOCK: usize = 512;
+    const SR: f64 = 48_000.0;
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+    for b in 0..10 {
+        for i in 0..BLOCK {
+            let n = (b * BLOCK + i) as f64;
+            let s = 0.25 * (TAU * 250.0 * n / SR).sin()
+                + 0.35 * (TAU * 1_000.0 * n / SR).sin()
+                + 0.20 * (TAU * 5_500.0 * n / SR).sin();
+            in_l[i] = s as f32;
+            in_r[i] = (s * 0.8) as f32;
+        }
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(900, 520);
+
+    // Select Band 2 (1 kHz, +7 dB) and export active Pro-Q 4 layout PNG
+    let xf = plot_transform_900x520();
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_000.0), xf.db_to_y(7.0));
+    write_argb_png(&preview_path("phase6_final_active.png"), 900, 520, engine.framebuffer());
+
+    // Open Preset Browser (Presets button x=352..456, y=6..28)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 400.0, 17.0);
+    // Capture preset via "Save" button in popup (x=486..540, y=64..86)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 510.0, 75.0);
+    write_argb_png(&preview_path("phase6_final_presets.png"), 900, 520, engine.framebuffer());
+
+    assert_eq!(adapter.plugin().shared_state().lock().unwrap().bank().len(), 1);
+
+    // Change Band 2 gain away from +7.0 dB
+    adapter
+        .plugin()
+        .params()
+        .set_plain(band_param(2, BandField::Gain), -12.0)
+        .unwrap();
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(2, BandField::Gain)),
+        Some(-12.0)
+    );
+
+    // Click "Load" button in popup (x=544..592, y=64..86) to apply selected preset 0
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 568.0, 75.0);
+    assert_eq!(
+        adapter.plugin().params().get_plain(band_param(2, BandField::Gain)),
+        Some(7.0)
+    );
+}

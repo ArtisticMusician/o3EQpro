@@ -1,0 +1,16 @@
+[package]
+name = "o3eq"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["plugin-exports"]
+plugin-exports = []
+
+[dependencies]
+o3crust = { path = "../../0_rust-o3crates/o3crust/o3crust_main/crates/o3crust", default-features = false }
+o3dsp = { package = "O3DSP", path = "../../0_rust-o3crates/o3dsp/o3dsp-main" }

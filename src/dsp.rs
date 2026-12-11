@@ -1,0 +1,570 @@
+use o3crust::params::ParamStore;
+use o3dsp::synthesis::filters::dynamic_eq::DynamicEqMode;
+use o3dsp::synthesis::filters::{
+    BandDynamics, ChannelPlacement, FilterChain, FilterShape, LinearPhaseFilterChain,
+    LinearPhaseResolution, TriggerSource,
+};
+
+use crate::params::{BandField, EQ_BANDS, band_param};
+
+#[derive(Debug, Clone, Copy)]
+struct BandApplied {
+    initialized: bool,
+    enabled: bool,
+    shape: usize,
+    frequency: f32,
+    gain: f32,
+    q: f32,
+    slope: f32,
+    dyn_enabled: bool,
+    dyn_mode: usize,
+    dyn_threshold_db: f32,
+    dyn_ratio: f32,
+    dyn_range_db: f32,
+    dyn_knee_db: f32,
+    dyn_attack_ms: f32,
+    dyn_release_ms: f32,
+    trigger_source: usize,
+    placement: usize,
+    solo: bool,
+    brickwall: bool,
+    phase: usize,
+}
+
+impl BandApplied {
+    const UNINITIALIZED: Self = Self {
+        initialized: false,
+        enabled: false,
+        shape: 0,
+        frequency: 0.0,
+        gain: 0.0,
+        q: 0.0,
+        slope: 0.0,
+        dyn_enabled: false,
+        dyn_mode: 0,
+        dyn_threshold_db: 0.0,
+        dyn_ratio: 0.0,
+        dyn_range_db: 0.0,
+        dyn_knee_db: 0.0,
+        dyn_attack_ms: 0.0,
+        dyn_release_ms: 0.0,
+        trigger_source: 0,
+        placement: 0,
+        solo: false,
+        brickwall: false,
+        phase: 0,
+    };
+}
+
+#[inline]
+fn map_dyn_mode(idx: usize) -> DynamicEqMode {
+    match idx {
+        1 => DynamicEqMode::Expand,
+        _ => DynamicEqMode::Compress,
+    }
+}
+
+#[inline]
+fn map_trigger_source(idx: usize) -> TriggerSource {
+    match idx {
+        1 => TriggerSource::Sidechain,
+        _ => TriggerSource::Main,
+    }
+}
+
+#[inline]
+fn map_placement(idx: usize) -> ChannelPlacement {
+    match idx {
+        1 => ChannelPlacement::Left,
+        2 => ChannelPlacement::Right,
+        3 => ChannelPlacement::Mid,
+        4 => ChannelPlacement::Side,
+        5 => ChannelPlacement::MidSideSplit,
+        _ => ChannelPlacement::Stereo,
+    }
+}
+
+#[inline]
+fn clamp_enum_idx(raw: f32, len: usize) -> usize {
+    if raw.is_finite() && len > 0 {
+        (raw.round() as isize).clamp(0, (len - 1) as isize) as usize
+    } else {
+        0
+    }
+}
+
+/// Real-time safe wrapper around `o3dsp::FilterChain` and `LinearPhaseFilterChain`
+/// with per-band parameter change tracking.
+pub struct EqDsp {
+    chain: FilterChain,
+    linear_source_chain: FilterChain,
+    linear_chain: LinearPhaseFilterChain,
+    has_linear_bands: bool,
+    linear_dirty: bool,
+    last_latency_samples: usize,
+    latency_changed: bool,
+    applied: [BandApplied; EQ_BANDS],
+}
+
+impl EqDsp {
+    /// Allocates the 32-band filter chains at `sample_rate` Hz (non-real-time).
+    pub fn new(sample_rate: f32) -> Self {
+        let chain = FilterChain::new(sample_rate, EQ_BANDS);
+        let mut linear_source_chain = FilterChain::new(sample_rate, EQ_BANDS);
+        for b in linear_source_chain.bands_mut() {
+            b.set_enabled(false);
+            b.snap_ramp();
+        }
+        let linear_chain = LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Medium);
+        let initial_lat = chain.latency_samples();
+        Self {
+            chain,
+            linear_source_chain,
+            linear_chain,
+            has_linear_bands: false,
+            linear_dirty: false,
+            last_latency_samples: initial_lat,
+            latency_changed: false,
+            applied: [BandApplied::UNINITIALIZED; EQ_BANDS],
+        }
+    }
+
+    /// Synchronizes all 32 bands from `params`, calling setters only when plain values change.
+    /// Returns `true` if any band configuration changed.
+    pub fn sync(&mut self, params: &ParamStore) -> bool {
+        let mut any_changed = false;
+        let mut linear_needs_rebuild = false;
+        let mut any_linear_enabled = false;
+        let prev_has_linear = self.has_linear_bands;
+
+        for i in 0..EQ_BANDS {
+            let applied = &mut self.applied[i];
+
+            let enabled = params
+                .get_plain(band_param(i, BandField::Enabled))
+                .unwrap_or(0.0)
+                >= 0.5;
+            let shape_idx = clamp_enum_idx(
+                params
+                    .get_plain(band_param(i, BandField::Shape))
+                    .unwrap_or(0.0),
+                FilterShape::ALL.len(),
+            );
+            let frequency = params
+                .get_plain(band_param(i, BandField::Frequency))
+                .unwrap_or(1_000.0);
+            let gain = params
+                .get_plain(band_param(i, BandField::Gain))
+                .unwrap_or(0.0);
+            let q = params
+                .get_plain(band_param(i, BandField::Q))
+                .unwrap_or(0.707);
+            let slope = params
+                .get_plain(band_param(i, BandField::Slope))
+                .unwrap_or(12.0);
+            let dyn_enabled = params
+                .get_plain(band_param(i, BandField::DynEnabled))
+                .unwrap_or(0.0)
+                >= 0.5;
+            let dyn_mode = clamp_enum_idx(
+                params
+                    .get_plain(band_param(i, BandField::DynMode))
+                    .unwrap_or(0.0),
+                2,
+            );
+            let dyn_threshold_db = params
+                .get_plain(band_param(i, BandField::DynThresholdDb))
+                .unwrap_or(-18.0);
+            let dyn_ratio = params
+                .get_plain(band_param(i, BandField::DynRatio))
+                .unwrap_or(3.0);
+            let dyn_range_db = params
+                .get_plain(band_param(i, BandField::DynRangeDb))
+                .unwrap_or(12.0);
+            let dyn_knee_db = params
+                .get_plain(band_param(i, BandField::DynKneeDb))
+                .unwrap_or(6.0);
+            let dyn_attack_ms = params
+                .get_plain(band_param(i, BandField::DynAttackMs))
+                .unwrap_or(10.0);
+            let dyn_release_ms = params
+                .get_plain(band_param(i, BandField::DynReleaseMs))
+                .unwrap_or(100.0);
+            let trigger_source = clamp_enum_idx(
+                params
+                    .get_plain(band_param(i, BandField::TriggerSource))
+                    .unwrap_or(0.0),
+                2,
+            );
+            let placement = clamp_enum_idx(
+                params
+                    .get_plain(band_param(i, BandField::Placement))
+                    .unwrap_or(0.0),
+                6,
+            );
+            let solo = params
+                .get_plain(band_param(i, BandField::Solo))
+                .unwrap_or(0.0)
+                >= 0.5;
+            let brickwall = params
+                .get_plain(band_param(i, BandField::Brickwall))
+                .unwrap_or(0.0)
+                >= 0.5;
+            let phase = clamp_enum_idx(
+                params
+                    .get_plain(band_param(i, BandField::Phase))
+                    .unwrap_or(0.0),
+                2,
+            );
+
+            let is_linear = phase == 1;
+            if enabled && is_linear {
+                any_linear_enabled = true;
+            }
+
+            let first = !applied.initialized;
+            let enabled_changed = first || enabled != applied.enabled;
+            let shape_changed = first || shape_idx != applied.shape;
+            let freq_changed = first || frequency.to_bits() != applied.frequency.to_bits();
+            let gain_changed = first || gain.to_bits() != applied.gain.to_bits();
+            let q_changed = first || q.to_bits() != applied.q.to_bits();
+            let slope_changed = shape_changed || slope.to_bits() != applied.slope.to_bits();
+            let brickwall_changed = shape_changed || brickwall != applied.brickwall;
+            let placement_changed = first || placement != applied.placement;
+            let solo_changed = first || solo != applied.solo;
+            let trigger_source_changed = first || trigger_source != applied.trigger_source;
+            let phase_changed = first || phase != applied.phase;
+            let dyn_changed = first
+                || dyn_enabled != applied.dyn_enabled
+                || dyn_mode != applied.dyn_mode
+                || dyn_threshold_db.to_bits() != applied.dyn_threshold_db.to_bits()
+                || dyn_ratio.to_bits() != applied.dyn_ratio.to_bits()
+                || dyn_range_db.to_bits() != applied.dyn_range_db.to_bits()
+                || dyn_knee_db.to_bits() != applied.dyn_knee_db.to_bits()
+                || dyn_attack_ms.to_bits() != applied.dyn_attack_ms.to_bits()
+                || dyn_release_ms.to_bits() != applied.dyn_release_ms.to_bits()
+                || trigger_source_changed;
+
+            let static_changed = enabled_changed
+                || shape_changed
+                || freq_changed
+                || gain_changed
+                || q_changed
+                || slope_changed
+                || brickwall_changed
+                || placement_changed
+                || solo_changed;
+
+            if static_changed || dyn_changed || phase_changed {
+                any_changed = true;
+
+                // 1. Update IIR FilterChain band
+                if let Some(band) = self.chain.band_mut(i) {
+                    let iir_enabled = if is_linear {
+                        enabled && dyn_enabled
+                    } else {
+                        enabled
+                    };
+                    let shape = FilterShape::ALL[shape_idx];
+                    let iir_gain = if is_linear
+                        && matches!(
+                            shape,
+                            FilterShape::Bell | FilterShape::LowShelf | FilterShape::HighShelf
+                        ) {
+                        0.0
+                    } else {
+                        gain
+                    };
+                    if band.is_enabled() != iir_enabled {
+                        band.set_enabled(iir_enabled);
+                    }
+                    if shape_changed || phase_changed {
+                        band.set_shape(shape);
+                    }
+                    if freq_changed || phase_changed {
+                        band.set_frequency_hz(frequency);
+                    }
+                    if gain_changed || phase_changed || shape_changed {
+                        band.set_gain_db(iir_gain);
+                    }
+                    if q_changed || phase_changed {
+                        band.set_q(q);
+                    }
+                    if slope_changed || phase_changed {
+                        let _ = band.set_slope_db_per_oct(slope);
+                    }
+                    if brickwall_changed || phase_changed {
+                        let _ = band.set_brickwall(brickwall);
+                    }
+                    if placement_changed || phase_changed {
+                        band.set_placement(map_placement(placement));
+                    }
+                    if solo_changed || phase_changed {
+                        band.set_solo(solo);
+                    }
+                    if dyn_changed || phase_changed {
+                        let trig = map_trigger_source(trigger_source);
+                        let dyn_cfg = BandDynamics {
+                            enabled: dyn_enabled,
+                            mode: map_dyn_mode(dyn_mode),
+                            threshold_db: dyn_threshold_db,
+                            ratio: dyn_ratio,
+                            range_db: dyn_range_db,
+                            knee_db: dyn_knee_db,
+                            attack_ms: dyn_attack_ms,
+                            release_ms: dyn_release_ms,
+                            trigger_source: trig,
+                            ..BandDynamics::default()
+                        };
+                        let _ = band.set_dynamics(dyn_cfg);
+                        band.set_trigger_source(trig);
+                    }
+                }
+
+                // 2. Update LinearPhase static source chain band
+                if let Some(lp_band) = self.linear_source_chain.band_mut(i) {
+                    let lp_enabled = enabled && is_linear;
+                    if lp_band.is_enabled() != lp_enabled {
+                        lp_band.set_enabled(lp_enabled);
+                    }
+                    if lp_enabled {
+                        lp_band.snap_ramp();
+                        if shape_changed || phase_changed {
+                            lp_band.set_shape(FilterShape::ALL[shape_idx]);
+                        }
+                        if freq_changed || phase_changed {
+                            lp_band.set_frequency_hz(frequency);
+                        }
+                        if gain_changed || phase_changed {
+                            lp_band.set_gain_db(gain);
+                        }
+                        if q_changed || phase_changed {
+                            lp_band.set_q(q);
+                        }
+                        if slope_changed || phase_changed {
+                            let _ = lp_band.set_slope_db_per_oct(slope);
+                        }
+                        if brickwall_changed || phase_changed {
+                            let _ = lp_band.set_brickwall(brickwall);
+                        }
+                        if placement_changed || phase_changed {
+                            lp_band.set_placement(map_placement(placement));
+                        }
+                        if solo_changed || phase_changed {
+                            lp_band.set_solo(solo);
+                        }
+                    }
+                }
+
+                if (is_linear && (enabled || enabled_changed)) || (phase_changed && !is_linear) {
+                    linear_needs_rebuild = true;
+                }
+            }
+
+            *applied = BandApplied {
+                initialized: true,
+                enabled,
+                shape: shape_idx,
+                frequency,
+                gain,
+                q,
+                slope,
+                dyn_enabled,
+                dyn_mode,
+                dyn_threshold_db,
+                dyn_ratio,
+                dyn_range_db,
+                dyn_knee_db,
+                dyn_attack_ms,
+                dyn_release_ms,
+                trigger_source,
+                placement,
+                solo,
+                brickwall,
+                phase,
+            };
+        }
+
+        self.has_linear_bands = any_linear_enabled;
+        if self.has_linear_bands && (linear_needs_rebuild || self.linear_dirty) {
+            let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
+            self.linear_dirty = false;
+            if !prev_has_linear {
+                self.linear_chain.reset();
+            }
+        }
+
+        let total_lat = self.latency_samples();
+        if total_lat != self.last_latency_samples {
+            self.last_latency_samples = total_lat;
+            self.latency_changed = true;
+        }
+
+        any_changed
+    }
+
+    /// Total processing latency in samples (IIR chain + active linear-phase FIR chain).
+    #[inline]
+    pub fn latency_samples(&self) -> usize {
+        let lp_lat = if self.has_linear_bands {
+            self.linear_chain.latency_samples()
+        } else {
+            0
+        };
+        self.chain.latency_samples() + lp_lat
+    }
+
+    /// Returns and clears whether total latency changed since the previous check.
+    #[inline]
+    pub fn take_latency_changed(&mut self) -> bool {
+        let ch = self.latency_changed | self.chain.take_latency_changed();
+        self.latency_changed = false;
+        ch
+    }
+
+    /// Updates sample rate across both IIR and linear-phase chains.
+    pub fn rebuild_for_sample_rate(&mut self, sample_rate: f32) {
+        let _ = self.chain.rebuild_for_sample_rate(sample_rate);
+        let _ = self.linear_source_chain.rebuild_for_sample_rate(sample_rate);
+        let _ = self.linear_chain.set_sample_rate(sample_rate);
+        if self.has_linear_bands {
+            self.linear_dirty = true;
+            let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
+            self.linear_dirty = false;
+        }
+        let total_lat = self.latency_samples();
+        if total_lat != self.last_latency_samples {
+            self.last_latency_samples = total_lat;
+            self.latency_changed = true;
+        }
+    }
+
+    /// Resets filter states across both IIR and linear-phase chains.
+    pub fn reset(&mut self) {
+        self.chain.reset();
+        self.linear_source_chain.reset();
+        self.linear_chain.reset();
+    }
+
+    /// Evaluates the combined static magnitude curve across IIR and linear-phase bands (zero-alloc).
+    pub fn evaluate_magnitude_db(&self, freqs_hz: &[f64], out_db: &mut [f64]) {
+        self.chain.evaluate_magnitude_db(freqs_hz, out_db);
+        if self.has_linear_bands {
+            for (i, &f) in freqs_hz.iter().enumerate() {
+                if i < out_db.len() {
+                    out_db[i] += self.linear_source_chain.magnitude_db_at(f);
+                }
+            }
+        }
+    }
+
+    /// Processes a stereo block through IIR and (when active) linear-phase chains in series (zero-alloc).
+    pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
+        if self.chain.has_solo() {
+            self.chain.process_block(left, right);
+            return;
+        }
+        if self.linear_source_chain.has_solo() {
+            self.linear_source_chain.process_block(left, right);
+            return;
+        }
+        self.chain.process_block(left, right);
+        if self.has_linear_bands {
+            self.linear_chain.process_block(left, right);
+        }
+    }
+
+    /// Processes a stereo block with an external sidechain key (zero-alloc).
+    pub fn process_block_with_sidechain(
+        &mut self,
+        left: &mut [f32],
+        right: &mut [f32],
+        sc_left: &[f32],
+        sc_right: &[f32],
+    ) {
+        if self.chain.has_solo() {
+            self.chain
+                .process_block_with_sidechain(left, right, sc_left, sc_right);
+            return;
+        }
+        if self.linear_source_chain.has_solo() {
+            self.linear_source_chain.process_block(left, right);
+            return;
+        }
+        self.chain
+            .process_block_with_sidechain(left, right, sc_left, sc_right);
+        if self.has_linear_bands {
+            self.linear_chain.process_block(left, right);
+        }
+    }
+
+    /// Processes a single stereo sample pair through the filter chain (zero-alloc).
+    #[inline]
+    pub fn process_sample(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let (l, r) = self.chain.process_stereo(left, right);
+        if self.has_linear_bands {
+            self.linear_chain.process_stereo(l, r)
+        } else {
+            (l, r)
+        }
+    }
+
+    #[inline]
+    pub fn chain(&self) -> &FilterChain {
+        &self.chain
+    }
+
+    #[inline]
+    pub fn chain_mut(&mut self) -> &mut FilterChain {
+        &mut self.chain
+    }
+
+    #[inline]
+    pub fn linear_chain(&self) -> &LinearPhaseFilterChain {
+        &self.linear_chain
+    }
+
+    #[inline]
+    pub fn linear_source_chain(&self) -> &FilterChain {
+        &self.linear_source_chain
+    }
+
+    #[inline]
+    pub fn has_linear_bands(&self) -> bool {
+        self.has_linear_bands
+    }
+
+    /// Returns `true` if any enabled band uses an external sidechain trigger.
+    #[inline]
+    pub fn has_sidechain_band(&self) -> bool {
+        self.chain
+            .bands()
+            .iter()
+            .any(|b| b.is_enabled() && b.dynamics().enabled && b.dynamics().trigger_source == TriggerSource::Sidechain)
+    }
+
+    /// Returns `(deepest_gr_left_db, deepest_gr_right_db, max_detector_db)` across enabled dynamic bands.
+    #[inline]
+    pub fn dynamics_readout(&self) -> (f32, f32, f32) {
+        let mut gr_l = 0.0_f32;
+        let mut gr_r = 0.0_f32;
+        let mut det = -144.0_f32;
+        for band in self.chain.bands() {
+            if band.is_enabled() && band.dynamics().enabled {
+                let gl = band.gain_reduction_db();
+                let gr = band.gain_reduction_right_db();
+                if gl.abs() > gr_l.abs() {
+                    gr_l = gl;
+                }
+                if gr.abs() > gr_r.abs() {
+                    gr_r = gr;
+                }
+                let d = band.detector_level_db();
+                if d.is_finite() && d > det {
+                    det = d;
+                }
+            }
+        }
+        (gr_l, gr_r, det)
+    }
+}
