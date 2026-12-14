@@ -5,8 +5,8 @@ use o3crust::imgui::widgets::{EditorKey, ImContext, widget_id};
 use o3crust::svg::raster::Color;
 
 use crate::params::{
-    AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM,
-    PHASE_INVERT_PARAM, band_param,
+    AUTO_GAIN_PARAM, BYPASS_PARAM, MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM,
+    PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS,
 };
 use crate::shared::CollisionSummary;
 
@@ -169,43 +169,50 @@ impl EqEditor {
             ui.tooltip("eq_add_tip", add_r, "Add EQ Band");
         }
 
-        // 2. Phase / Latency mode indicator (centered in left zone) + Recessed Center Instance Label
+        // 2. Global Processing Mode selector (Zero Latency | Natural Phase | Linear Phase)
         let inst_r = Self::instance_btn_rect_for(w, h);
-        let lat_samples = self.latency_snapshot.samples();
-        let phase_lbl = if lat_samples > 0 {
-            format!("Linear Phase ({lat_samples} smp)")
-        } else {
-            "Zero Latency".to_string()
-        };
-        let left_zone_w = (inst_r.x - add_r.right()).max(80.0);
-        let phs_w = 110.0_f32.min(left_zone_w);
-        let phs_r = Rect::new(
-            add_r.right() + (left_zone_w - phs_w).max(4.0) * 0.5,
-            tray.y + 3.0,
-            phs_w,
-            20.0,
+        let mode_idx = (self.plain_param(params, PROCESSING_MODE_PARAM).round() as usize)
+            .min(PROCESSING_MODE_VARIANTS.len() - 1);
+        let mode_lbl = PROCESSING_MODE_VARIANTS[mode_idx];
+        let mode_r = Self::proc_mode_btn_rect_for(w, h);
+        let mode_open = ui.is_popup_open("eq_proc_mode_popup");
+        let (mode_clicked, _) = proq_button(
+            ui,
+            false,
+            "eq_bar_proc_mode",
+            mode_r,
+            mode_open,
+            Some(Color::rgba(0, 0, 0, 0)),
+            clip,
         );
-        let (phs_clicked, _) = proq_button(ui, false, "eq_bar_phase", phs_r, false, Some(Color::rgba(0, 0, 0, 0)), clip);
+        let mode_col = if mode_open {
+            ACCENT_GOLD
+        } else if mode_idx == 2 {
+            ACCENT_CYAN
+        } else {
+            TEXT_PRIMARY
+        };
         draw_text_centered(
             ui,
             false,
             fonts.regular,
             10.0,
-            phs_r,
-            &phase_lbl,
-            if lat_samples > 0 { ACCENT_CYAN } else { TEXT_MUTED },
+            mode_r,
+            mode_lbl,
+            mode_col,
             clip,
         );
-        if phs_clicked {
-            if let Some(sel_b) = self
-                .active_band_indices
-                .iter()
-                .copied()
-                .find(|&b| self.selected_bands[b])
-            {
-                let cur = self.plain_param(params, band_param(sel_b, BandField::Phase)).round() as usize;
-                self.commit_instant(params, band_param(sel_b, BandField::Phase), if cur == 1 { 0.0 } else { 1.0 });
+        if mode_clicked {
+            self.output_popover_open = false;
+            ui.close_popup("eq_analyzer_popup");
+            if mode_open {
+                ui.close_popup("eq_proc_mode_popup");
+            } else {
+                ui.open_popup("eq_proc_mode_popup");
             }
+        }
+        if self.tooltips_enabled && !ui.is_popup_open("eq_proc_mode_popup") {
+            ui.tooltip("eq_proc_mode_tip", mode_r, "Processing Mode");
         }
 
         // 3. Borderless Center Instance Label inside Trapezoid Cradle
@@ -294,6 +301,7 @@ impl EqEditor {
         );
         if ana_clicked {
             self.output_popover_open = false;
+            ui.close_popup("eq_proc_mode_popup");
             if ana_open {
                 ui.close_popup("eq_analyzer_popup");
             } else {
@@ -364,7 +372,79 @@ impl EqEditor {
         );
         if out_clicked {
             ui.close_popup("eq_analyzer_popup");
+            ui.close_popup("eq_proc_mode_popup");
             self.output_popover_open = !self.output_popover_open;
+        }
+
+        // Floating Processing Mode Popup
+        if let Some(pop_r) = ui.begin_popup_sized("eq_proc_mode_popup", mode_r, 124.0, 84.0) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+            for (idx, &label) in PROCESSING_MODE_VARIANTS.iter().enumerate() {
+                let ir = Rect::new(
+                    pop_r.x + 4.0,
+                    pop_r.y + 6.0 + idx as f32 * 24.0,
+                    pop_r.w - 8.0,
+                    22.0,
+                );
+                let is_cur = idx == mode_idx;
+                let (clicked, _) = proq_button(
+                    ui,
+                    true,
+                    &format!("eq_pmode_{idx}"),
+                    ir,
+                    is_cur,
+                    None,
+                    pop_r,
+                );
+                if is_cur {
+                    push_cmd(
+                        ui,
+                        true,
+                        DrawCmd::FilledRoundedRect {
+                            rect: Rect::new(ir.x + 6.0, ir.y + 8.5, 5.0, 5.0),
+                            radius: 2.5,
+                            color: ACCENT_GOLD,
+                            clip: pop_r,
+                        },
+                    );
+                }
+                draw_text(
+                    ui,
+                    true,
+                    fonts.regular,
+                    11.0,
+                    ir.x + 16.0,
+                    ir.y + 4.0,
+                    label,
+                    if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY },
+                    pop_r,
+                );
+                if clicked {
+                    self.commit_instant(params, PROCESSING_MODE_PARAM, idx as f32);
+                    ui.close_popup("eq_proc_mode_popup");
+                }
+            }
+            ui.end_popup();
         }
 
         // Floating Analyzer Popover (Screenshot 4)

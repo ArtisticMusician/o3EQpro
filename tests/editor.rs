@@ -1184,3 +1184,63 @@ fn proq4_ui_all_views_and_min_size_preview() {
     write_argb_png(&preview_path("proq4_07_min_size.png"), 760, 460, engine.framebuffer());
     engine.write_svg(&preview_path("proq4_07_min_size.svg")).expect("write svg");
 }
+
+#[test]
+fn processing_mode_popup_switches_to_natural_phase_and_exports_previews() {
+    use o3eq::params::PROCESSING_MODE_PARAM;
+
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(44_100.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 0.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 15_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 24.0).unwrap();
+        p.set_plain(band_param(0, BandField::Q), 1.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    // 1. Click Processing Mode button to open popup
+    let mode_r = EqEditor::proc_mode_btn_rect_for(1060.0, 580.0);
+    click_at(
+        &mut engine,
+        editor.as_mut(),
+        bridge.as_ref(),
+        mode_r.x + mode_r.w * 0.5,
+        mode_r.y + mode_r.h * 0.5,
+    );
+    write_argb_png(
+        &preview_path("natural_phase_popup.png"),
+        1060,
+        580,
+        engine.framebuffer(),
+    );
+
+    // 2. Click "Natural Phase" (second item in 124x84 popup anchored above mode_r)
+    // Popup y = mode_r.y - 84.0; item 1 is at pop_r.y + 6.0 + 24.0 + 11.0
+    let item_x = mode_r.x + 40.0;
+    let item_y = mode_r.y - 84.0 + 6.0 + 24.0 + 11.0;
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), item_x, item_y);
+
+    assert_eq!(
+        adapter.plugin().params().get_plain(PROCESSING_MODE_PARAM),
+        Some(1.0)
+    );
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    write_argb_png(
+        &preview_path("natural_phase_active.png"),
+        1060,
+        580,
+        engine.framebuffer(),
+    );
+}

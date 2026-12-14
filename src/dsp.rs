@@ -1,11 +1,11 @@
 use o3crust::params::ParamStore;
 use o3dsp::synthesis::filters::dynamic_eq::DynamicEqMode;
 use o3dsp::synthesis::filters::{
-    BandDynamics, ChannelPlacement, FilterChain, FilterShape, LinearPhaseFilterChain,
-    LinearPhaseResolution, TriggerSource,
+    BandDynamics, ChannelPlacement, FilterBand, FilterChain, FilterShape, LinearPhaseFilterChain,
+    LinearPhaseResolution, NaturalPhaseFilterChain, ProcessingMode, TriggerSource,
 };
 
-use crate::params::{BandField, EQ_BANDS, band_param};
+use crate::params::{BandField, EQ_BANDS, PROCESSING_MODE_PARAM, band_param};
 
 #[derive(Debug, Clone, Copy)]
 struct BandApplied {
@@ -85,6 +85,15 @@ fn map_placement(idx: usize) -> ChannelPlacement {
 }
 
 #[inline]
+fn map_processing_mode(idx: usize) -> ProcessingMode {
+    match idx {
+        1 => ProcessingMode::NaturalPhase,
+        2 => ProcessingMode::LinearPhase,
+        _ => ProcessingMode::ZeroLatency,
+    }
+}
+
+#[inline]
 fn clamp_enum_idx(raw: f32, len: usize) -> usize {
     if raw.is_finite() && len > 0 {
         (raw.round() as isize).clamp(0, (len - 1) as isize) as usize
@@ -93,12 +102,15 @@ fn clamp_enum_idx(raw: f32, len: usize) -> usize {
     }
 }
 
-/// Real-time safe wrapper around `o3dsp::FilterChain` and `LinearPhaseFilterChain`
-/// with per-band parameter change tracking.
+/// Real-time safe wrapper around `o3dsp::FilterChain`, `NaturalPhaseFilterChain`,
+/// and `LinearPhaseFilterChain` with per-band parameter change tracking.
 pub struct EqDsp {
     chain: FilterChain,
+    natural_chain: NaturalPhaseFilterChain,
     linear_source_chain: FilterChain,
     linear_chain: LinearPhaseFilterChain,
+    processing_mode: ProcessingMode,
+    mode_initialized: bool,
     has_linear_bands: bool,
     linear_dirty: bool,
     last_latency_samples: usize,
@@ -110,6 +122,7 @@ impl EqDsp {
     /// Allocates the 32-band filter chains at `sample_rate` Hz (non-real-time).
     pub fn new(sample_rate: f32) -> Self {
         let chain = FilterChain::new(sample_rate, EQ_BANDS);
+        let natural_chain = NaturalPhaseFilterChain::new(sample_rate, EQ_BANDS);
         let mut linear_source_chain = FilterChain::new(sample_rate, EQ_BANDS);
         for b in linear_source_chain.bands_mut() {
             b.set_enabled(false);
@@ -119,8 +132,11 @@ impl EqDsp {
         let initial_lat = chain.latency_samples();
         Self {
             chain,
+            natural_chain,
             linear_source_chain,
             linear_chain,
+            processing_mode: ProcessingMode::ZeroLatency,
+            mode_initialized: false,
             has_linear_bands: false,
             linear_dirty: false,
             last_latency_samples: initial_lat,
@@ -132,7 +148,14 @@ impl EqDsp {
     /// Synchronizes all 32 bands from `params`, calling setters only when plain values change.
     /// Returns `true` if any band configuration changed.
     pub fn sync(&mut self, params: &ParamStore) -> bool {
-        let mut any_changed = false;
+        let mode_idx = clamp_enum_idx(
+            params.get_plain(PROCESSING_MODE_PARAM).unwrap_or(0.0),
+            3,
+        );
+        let mode = map_processing_mode(mode_idx);
+        let mode_changed = !self.mode_initialized || mode != self.processing_mode;
+
+        let mut any_changed = mode_changed;
         let mut linear_needs_rebuild = false;
         let mut any_linear_enabled = false;
         let prev_has_linear = self.has_linear_bands;
@@ -217,7 +240,7 @@ impl EqDsp {
                 2,
             );
 
-            let is_linear = phase == 1;
+            let is_linear = mode == ProcessingMode::LinearPhase || phase == 1;
             if enabled && is_linear {
                 any_linear_enabled = true;
             }
@@ -255,73 +278,75 @@ impl EqDsp {
                 || placement_changed
                 || solo_changed;
 
-            if static_changed || dyn_changed || phase_changed {
+            if static_changed || dyn_changed || phase_changed || mode_changed {
                 any_changed = true;
 
-                // 1. Update IIR FilterChain band
-                if let Some(band) = self.chain.band_mut(i) {
-                    let iir_enabled = if is_linear {
-                        enabled && dyn_enabled
-                    } else {
-                        enabled
-                    };
-                    let shape = FilterShape::ALL[shape_idx];
-                    let iir_gain = if is_linear
-                        && matches!(
-                            shape,
-                            FilterShape::Bell | FilterShape::LowShelf | FilterShape::HighShelf
-                        ) {
-                        0.0
-                    } else {
-                        gain
-                    };
-                    // For a linear-phase band the linear-phase FIR carries the static
-                    // shape, and the IIR stage is re-enabled only to run the dynamics. So
-                    // the IIR stage must not also apply the static cut slope (or a
-                    // brickwall), or the slope lands in both stages and doubles. Zero it
-                    // here, mirroring the gain zeroing above.
-                    let iir_slope = if is_linear
-                        && matches!(
-                            shape,
-                            FilterShape::LowCut | FilterShape::HighCut | FilterShape::BandPass
-                        ) {
-                        0.0
-                    } else {
-                        slope
-                    };
-                    let iir_brickwall = if is_linear { false } else { brickwall };
+                let iir_enabled = if is_linear {
+                    enabled && dyn_enabled
+                } else {
+                    enabled
+                };
+                let shape = FilterShape::ALL[shape_idx];
+                let iir_gain = if is_linear
+                    && matches!(
+                        shape,
+                        FilterShape::Bell | FilterShape::LowShelf | FilterShape::HighShelf
+                    ) {
+                    0.0
+                } else {
+                    gain
+                };
+                // For a linear-phase band the linear-phase FIR carries the static
+                // shape, and the IIR stage is re-enabled only to run the dynamics. So
+                // the IIR stage must not also apply the static cut slope (or a
+                // brickwall), or the slope lands in both stages and doubles. Zero it
+                // here, mirroring the gain zeroing above.
+                let iir_slope = if is_linear
+                    && matches!(
+                        shape,
+                        FilterShape::LowCut | FilterShape::HighCut | FilterShape::BandPass
+                    ) {
+                    0.0
+                } else {
+                    slope
+                };
+                let iir_brickwall = if is_linear { false } else { brickwall };
+                let trig = map_trigger_source(trigger_source);
+                let plc = map_placement(placement);
+                let dmode = map_dyn_mode(dyn_mode);
+
+                let sync_iir_band = |band: &mut FilterBand, force_all: bool| {
                     if band.is_enabled() != iir_enabled {
                         band.set_enabled(iir_enabled);
                     }
-                    if shape_changed || phase_changed {
+                    if shape_changed || phase_changed || force_all {
                         band.set_shape(shape);
                     }
-                    if freq_changed || phase_changed {
+                    if freq_changed || phase_changed || force_all {
                         band.set_frequency_hz(frequency);
                     }
-                    if gain_changed || phase_changed || shape_changed {
+                    if gain_changed || phase_changed || shape_changed || force_all {
                         band.set_gain_db(iir_gain);
                     }
-                    if q_changed || phase_changed {
+                    if q_changed || phase_changed || force_all {
                         band.set_q(q);
                     }
-                    if slope_changed || phase_changed {
+                    if slope_changed || phase_changed || force_all {
                         let _ = band.set_slope_db_per_oct(iir_slope);
                     }
-                    if brickwall_changed || phase_changed {
+                    if brickwall_changed || phase_changed || force_all {
                         let _ = band.set_brickwall(iir_brickwall);
                     }
-                    if placement_changed || phase_changed {
-                        band.set_placement(map_placement(placement));
+                    if placement_changed || phase_changed || force_all {
+                        band.set_placement(plc);
                     }
-                    if solo_changed || phase_changed {
+                    if solo_changed || phase_changed || force_all {
                         band.set_solo(solo);
                     }
-                    if dyn_changed || phase_changed {
-                        let trig = map_trigger_source(trigger_source);
+                    if dyn_changed || phase_changed || force_all {
                         let dyn_cfg = BandDynamics {
                             enabled: dyn_enabled,
-                            mode: map_dyn_mode(dyn_mode),
+                            mode: dmode,
                             threshold_db: dyn_threshold_db,
                             ratio: dyn_ratio,
                             range_db: dyn_range_db,
@@ -334,9 +359,22 @@ impl EqDsp {
                         let _ = band.set_dynamics(dyn_cfg);
                         band.set_trigger_source(trig);
                     }
+                };
+
+                // 1. Update 1x IIR FilterChain band
+                if let Some(band) = self.chain.band_mut(i) {
+                    sync_iir_band(band, false);
                 }
 
-                // 2. Update LinearPhase static source chain band
+                // 2. Update NaturalPhase oversampled FilterChain band
+                if let Some(np_band) = self.natural_chain.band_mut(i) {
+                    sync_iir_band(np_band, mode_changed);
+                    if mode == ProcessingMode::NaturalPhase && mode_changed {
+                        np_band.snap_ramp();
+                    }
+                }
+
+                // 3. Update LinearPhase static source chain band
                 if let Some(lp_band) = self.linear_source_chain.band_mut(i) {
                     let lp_enabled = enabled && is_linear;
                     if lp_band.is_enabled() != lp_enabled {
@@ -344,34 +382,36 @@ impl EqDsp {
                     }
                     if lp_enabled {
                         lp_band.snap_ramp();
-                        if shape_changed || phase_changed {
-                            lp_band.set_shape(FilterShape::ALL[shape_idx]);
+                        if shape_changed || phase_changed || mode_changed {
+                            lp_band.set_shape(shape);
                         }
-                        if freq_changed || phase_changed {
+                        if freq_changed || phase_changed || mode_changed {
                             lp_band.set_frequency_hz(frequency);
                         }
-                        if gain_changed || phase_changed {
+                        if gain_changed || phase_changed || mode_changed {
                             lp_band.set_gain_db(gain);
                         }
-                        if q_changed || phase_changed {
+                        if q_changed || phase_changed || mode_changed {
                             lp_band.set_q(q);
                         }
-                        if slope_changed || phase_changed {
+                        if slope_changed || phase_changed || mode_changed {
                             let _ = lp_band.set_slope_db_per_oct(slope);
                         }
-                        if brickwall_changed || phase_changed {
+                        if brickwall_changed || phase_changed || mode_changed {
                             let _ = lp_band.set_brickwall(brickwall);
                         }
-                        if placement_changed || phase_changed {
-                            lp_band.set_placement(map_placement(placement));
+                        if placement_changed || phase_changed || mode_changed {
+                            lp_band.set_placement(plc);
                         }
-                        if solo_changed || phase_changed {
+                        if solo_changed || phase_changed || mode_changed {
                             lp_band.set_solo(solo);
                         }
                     }
                 }
 
-                if (is_linear && (enabled || enabled_changed)) || (phase_changed && !is_linear) {
+                if (is_linear && (enabled || enabled_changed || mode_changed))
+                    || ((phase_changed || mode_changed) && !is_linear)
+                {
                     linear_needs_rebuild = true;
                 }
             }
@@ -400,8 +440,17 @@ impl EqDsp {
             };
         }
 
-        self.has_linear_bands = any_linear_enabled;
-        if self.has_linear_bands && (linear_needs_rebuild || self.linear_dirty) {
+        self.processing_mode = mode;
+        self.mode_initialized = true;
+        if mode_changed && mode == ProcessingMode::NaturalPhase {
+            self.natural_chain.reset();
+        }
+        self.has_linear_bands = mode == ProcessingMode::LinearPhase || any_linear_enabled;
+        if self.has_linear_bands
+            && (linear_needs_rebuild
+                || self.linear_dirty
+                || (mode_changed && mode == ProcessingMode::LinearPhase))
+        {
             let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
             self.linear_dirty = false;
             if !prev_has_linear {
@@ -418,7 +467,7 @@ impl EqDsp {
         any_changed
     }
 
-    /// Total processing latency in samples (IIR chain + active linear-phase FIR chain).
+    /// Total processing latency in samples (active minimum/natural-phase chain + active linear-phase FIR chain).
     #[inline]
     pub fn latency_samples(&self) -> usize {
         let lp_lat = if self.has_linear_bands {
@@ -426,20 +475,28 @@ impl EqDsp {
         } else {
             0
         };
-        self.chain.latency_samples() + lp_lat
+        let base_lat = if self.processing_mode == ProcessingMode::NaturalPhase {
+            self.natural_chain.latency_samples()
+        } else {
+            self.chain.latency_samples()
+        };
+        base_lat + lp_lat
     }
 
     /// Returns and clears whether total latency changed since the previous check.
     #[inline]
     pub fn take_latency_changed(&mut self) -> bool {
-        let ch = self.latency_changed | self.chain.take_latency_changed();
+        let ch = self.latency_changed
+            | self.chain.take_latency_changed()
+            | self.natural_chain.chain_mut().take_latency_changed();
         self.latency_changed = false;
         ch
     }
 
-    /// Updates sample rate across both IIR and linear-phase chains.
+    /// Updates sample rate across IIR, Natural Phase, and linear-phase chains.
     pub fn rebuild_for_sample_rate(&mut self, sample_rate: f32) {
         let _ = self.chain.rebuild_for_sample_rate(sample_rate);
+        self.natural_chain.rebuild_for_sample_rate(sample_rate);
         let _ = self.linear_source_chain.rebuild_for_sample_rate(sample_rate);
         let _ = self.linear_chain.set_sample_rate(sample_rate);
         if self.has_linear_bands {
@@ -454,16 +511,21 @@ impl EqDsp {
         }
     }
 
-    /// Resets filter states across both IIR and linear-phase chains.
+    /// Resets filter states across IIR, Natural Phase, and linear-phase chains.
     pub fn reset(&mut self) {
         self.chain.reset();
+        self.natural_chain.reset();
         self.linear_source_chain.reset();
         self.linear_chain.reset();
     }
 
-    /// Evaluates the combined static magnitude curve across IIR and linear-phase bands (zero-alloc).
+    /// Evaluates the combined static magnitude curve across the active chain and linear-phase bands (zero-alloc).
     pub fn evaluate_magnitude_db(&self, freqs_hz: &[f64], out_db: &mut [f64]) {
-        self.chain.evaluate_magnitude_db(freqs_hz, out_db);
+        if self.processing_mode == ProcessingMode::NaturalPhase {
+            self.natural_chain.evaluate_magnitude_db(freqs_hz, out_db);
+        } else {
+            self.chain.evaluate_magnitude_db(freqs_hz, out_db);
+        }
         if self.has_linear_bands {
             for (i, &f) in freqs_hz.iter().enumerate() {
                 if i < out_db.len() {
@@ -473,17 +535,29 @@ impl EqDsp {
         }
     }
 
-    /// Processes a stereo block through IIR and (when active) linear-phase chains in series (zero-alloc).
+    /// Processes a stereo block through the active chain and (when active) linear-phase chain in series (zero-alloc).
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
-        if self.chain.has_solo() {
+        if self.processing_mode == ProcessingMode::NaturalPhase {
+            if self.natural_chain.has_solo() {
+                self.natural_chain.process_block(left, right);
+                return;
+            }
+            if self.linear_source_chain.has_solo() {
+                self.linear_source_chain.process_block(left, right);
+                return;
+            }
+            self.natural_chain.process_block(left, right);
+        } else {
+            if self.chain.has_solo() {
+                self.chain.process_block(left, right);
+                return;
+            }
+            if self.linear_source_chain.has_solo() {
+                self.linear_source_chain.process_block(left, right);
+                return;
+            }
             self.chain.process_block(left, right);
-            return;
         }
-        if self.linear_source_chain.has_solo() {
-            self.linear_source_chain.process_block(left, right);
-            return;
-        }
-        self.chain.process_block(left, right);
         if self.has_linear_bands {
             self.linear_chain.process_block(left, right);
         }
@@ -497,17 +571,31 @@ impl EqDsp {
         sc_left: &[f32],
         sc_right: &[f32],
     ) {
-        if self.chain.has_solo() {
+        if self.processing_mode == ProcessingMode::NaturalPhase {
+            if self.natural_chain.has_solo() {
+                self.natural_chain
+                    .process_block_with_sidechain(left, right, sc_left, sc_right);
+                return;
+            }
+            if self.linear_source_chain.has_solo() {
+                self.linear_source_chain.process_block(left, right);
+                return;
+            }
+            self.natural_chain
+                .process_block_with_sidechain(left, right, sc_left, sc_right);
+        } else {
+            if self.chain.has_solo() {
+                self.chain
+                    .process_block_with_sidechain(left, right, sc_left, sc_right);
+                return;
+            }
+            if self.linear_source_chain.has_solo() {
+                self.linear_source_chain.process_block(left, right);
+                return;
+            }
             self.chain
                 .process_block_with_sidechain(left, right, sc_left, sc_right);
-            return;
         }
-        if self.linear_source_chain.has_solo() {
-            self.linear_source_chain.process_block(left, right);
-            return;
-        }
-        self.chain
-            .process_block_with_sidechain(left, right, sc_left, sc_right);
         if self.has_linear_bands {
             self.linear_chain.process_block(left, right);
         }
@@ -516,12 +604,26 @@ impl EqDsp {
     /// Processes a single stereo sample pair through the filter chain (zero-alloc).
     #[inline]
     pub fn process_sample(&mut self, left: f32, right: f32) -> (f32, f32) {
-        let (l, r) = self.chain.process_stereo(left, right);
+        let (l, r) = if self.processing_mode == ProcessingMode::NaturalPhase {
+            self.natural_chain.process_stereo(left, right)
+        } else {
+            self.chain.process_stereo(left, right)
+        };
         if self.has_linear_bands {
             self.linear_chain.process_stereo(l, r)
         } else {
             (l, r)
         }
+    }
+
+    #[inline]
+    pub fn processing_mode(&self) -> ProcessingMode {
+        self.processing_mode
+    }
+
+    #[inline]
+    pub fn natural_chain(&self) -> &NaturalPhaseFilterChain {
+        &self.natural_chain
     }
 
     #[inline]
@@ -552,8 +654,12 @@ impl EqDsp {
     /// Returns `true` if any enabled band uses an external sidechain trigger.
     #[inline]
     pub fn has_sidechain_band(&self) -> bool {
-        self.chain
-            .bands()
+        let bands = if self.processing_mode == ProcessingMode::NaturalPhase {
+            self.natural_chain.bands()
+        } else {
+            self.chain.bands()
+        };
+        bands
             .iter()
             .any(|b| b.is_enabled() && b.dynamics().enabled && b.dynamics().trigger_source == TriggerSource::Sidechain)
     }
@@ -564,7 +670,12 @@ impl EqDsp {
         let mut gr_l = 0.0_f32;
         let mut gr_r = 0.0_f32;
         let mut det = -144.0_f32;
-        for band in self.chain.bands() {
+        let bands = if self.processing_mode == ProcessingMode::NaturalPhase {
+            self.natural_chain.bands()
+        } else {
+            self.chain.bands()
+        };
+        for band in bands {
             if band.is_enabled() && band.dynamics().enabled {
                 let gl = band.gain_reduction_db();
                 let gr = band.gain_reduction_right_db();

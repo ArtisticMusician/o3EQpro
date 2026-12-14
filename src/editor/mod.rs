@@ -21,7 +21,7 @@ use o3crust::params::{LimitsInfo, ParamStore};
 use o3dsp::synthesis::filters::{ChannelPlacement, FilterChain, FilterShape};
 use o3dsp::synthesis::spectral::log_spectrum::SpectrumFeed;
 
-use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, band_param};
+use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM, band_param};
 use crate::shared::{
     CollisionSummary, CurveSnapshot, InstanceSharedState, LatencySnapshot, MeterSnapshot,
     PEER_BINS, SPECTRUM_BINS, compute_collisions,
@@ -101,6 +101,7 @@ pub struct EqEditor {
 
     // UI-side per-band & per-channel curve evaluation
     ui_chain: FilterChain,
+    ui_chain_sr: f32,
     band_curve_db: Vec<Vec<f32>>,
     band_dyn_curve_db: Vec<Vec<f32>>,
     channel_curves_db: Vec<Vec<f32>>,
@@ -224,6 +225,20 @@ impl EqEditor {
     pub fn add_band_rect_for(w: f32, h: f32) -> Rect {
         let tray = Self::bottom_tray_rect_for(w, h);
         Rect::new(tray.x + 26.0, tray.y + 3.0, 52.0, 20.0)
+    }
+
+    pub fn proc_mode_btn_rect_for(w: f32, h: f32) -> Rect {
+        let tray = Self::bottom_tray_rect_for(w, h);
+        let add_r = Self::add_band_rect_for(w, h);
+        let inst_r = Self::instance_btn_rect_for(w, h);
+        let left_zone_w = (inst_r.x - add_r.right()).max(80.0);
+        let mode_w = 110.0_f32.min(left_zone_w);
+        Rect::new(
+            add_r.right() + (left_zone_w - mode_w).max(4.0) * 0.5,
+            tray.y + 3.0,
+            mode_w,
+            20.0,
+        )
     }
 
     pub fn instance_btn_rect_for(w: f32, h: f32) -> Rect {
@@ -394,6 +409,7 @@ impl EqEditor {
             peer_meta: Vec::with_capacity(16),
             collision_sums: [0.0; PEER_BINS],
             ui_chain,
+            ui_chain_sr: 48_000.0,
             band_curve_db: vec![vec![0.0; DISP_BINS]; EQ_BANDS],
             band_dyn_curve_db: vec![vec![0.0; DISP_BINS]; EQ_BANDS],
             channel_curves_db: vec![vec![0.0; DISP_BINS]; 5],
@@ -533,6 +549,7 @@ impl EqEditor {
     pub(crate) fn any_popup_open(&self, ui: &ImContext) -> bool {
         self.output_popover_open
             || ui.is_popup_open("eq_preset_popup")
+            || ui.is_popup_open("eq_proc_mode_popup")
             || ui.is_popup_open("eq_analyzer_popup")
             || ui.is_popup_open("eq_shape_popup")
             || ui.is_popup_open("eq_slope_popup")
@@ -541,6 +558,14 @@ impl EqEditor {
     }
 
     fn sync_ui_curves(&mut self, params: &dyn ParamHost) {
+        let mode_idx = (self.plain_param(params, PROCESSING_MODE_PARAM).round() as usize).min(2);
+        let target_sr = if mode_idx == 1 { 192_000.0 } else { 48_000.0 };
+        if (target_sr - self.ui_chain_sr).abs() > 1.0 {
+            self.ui_chain_sr = target_sr;
+            self.ui_chain.set_sample_rate(target_sr);
+            self.last_band_sig.fill(u64::MAX);
+        }
+
         let mut any_dirty = false;
         for b in 0..EQ_BANDS {
             let enabled = self.plain_param(params, band_param(b, BandField::Enabled)) >= 0.5;

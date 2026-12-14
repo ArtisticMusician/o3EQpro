@@ -639,3 +639,86 @@ fn clap_runtime_linear_phase_flip_notifies_host_editor_and_headless() {
         ((*clap_ptr).destroy)(clap_ptr);
     }
 }
+
+#[test]
+fn natural_phase_reports_exact_impulse_latency_at_48k_and_96k() {
+    use o3eq::params::PROCESSING_MODE_PARAM;
+
+    for &(sr, expected_lat) in &[(48_000.0_f64, 79_u32), (96_000.0_f64, 71_u32)] {
+        let mut adapter = PluginAdapter::<EqPlugin>::new();
+        adapter.initialize();
+        adapter.setup_processing(sr, 512);
+        adapter.set_active(true);
+
+        adapter
+            .plugin()
+            .params()
+            .set_plain(PROCESSING_MODE_PARAM, 1.0)
+            .unwrap();
+
+        let mut imp_l = [0.0_f32; 512];
+        let mut imp_r = [0.0_f32; 512];
+        imp_l[0] = 1.0;
+        imp_r[0] = 1.0;
+        let mut out_l = [0.0_f32; 512];
+        let mut out_r = [0.0_f32; 512];
+        let transport = TransportInfo::default();
+
+        adapter.process_slices(
+            &[&imp_l[..], &imp_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            512,
+            &transport,
+        );
+
+        let reported = adapter.plugin().latency_samples();
+        assert_eq!(reported, expected_lat, "sr={sr}: reported {reported} != {expected_lat}");
+        let (peak_idx, _) = out_l
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+            .unwrap();
+        assert_eq!(
+            peak_idx, expected_lat as usize,
+            "sr={sr}: impulse peak {peak_idx} != {expected_lat}"
+        );
+    }
+}
+
+#[test]
+fn global_processing_mode_transitions_update_reported_latency_and_dirty_flag() {
+    use o3eq::params::PROCESSING_MODE_PARAM;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let zero = [0.0_f32; 512];
+    let mut out_l = [0.0_f32; 512];
+    let mut out_r = [0.0_f32; 512];
+    let transport = TransportInfo::default();
+
+    // 1. Zero Latency -> 0 smp
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 0);
+    let _ = adapter.plugin().latency_snapshot().take_dirty();
+
+    // 2. Natural Phase -> 79 smp
+    adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, 1.0).unwrap();
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 79);
+    assert!(adapter.plugin().latency_snapshot().take_dirty());
+
+    // 3. Linear Phase (even with 0 enabled bands) -> 768 smp
+    adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, 2.0).unwrap();
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 768);
+    assert!(adapter.plugin().latency_snapshot().take_dirty());
+
+    // 4. Back to Zero Latency -> 0 smp
+    adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, 0.0).unwrap();
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 0);
+    assert!(adapter.plugin().latency_snapshot().take_dirty());
+}

@@ -7,7 +7,7 @@ use o3crust::params::{
 pub const EQ_BANDS: usize = 32;
 pub const MAX_ACTIVE_BANDS: usize = 24;
 pub const PARAMS_PER_BAND: usize = 19;
-pub const GLOBAL_PARAM_COUNT: usize = 6;
+pub const GLOBAL_PARAM_COUNT: usize = 7;
 
 pub const BAND_SHAPE_VARIANTS: &[&str] = &[
     "Bell",
@@ -33,6 +33,7 @@ pub const PLACEMENT_VARIANTS: &[&str] = &[
     "MidSideSplit",
 ];
 pub const PHASE_MODE_VARIANTS: &[&str] = &["ZeroLatency", "Linear"];
+pub const PROCESSING_MODE_VARIANTS: &[&str] = &["Zero Latency", "Natural Phase", "Linear Phase"];
 
 const BAND_TEMPLATE: &[ParamTemplate] = &[
     ParamTemplate::new(
@@ -303,6 +304,7 @@ pub const AUTO_GAIN_PARAM: usize = OUTPUT_GAIN_PARAM + 1;
 pub const AUTO_GAIN_TARGET_PARAM: usize = AUTO_GAIN_PARAM + 1;
 pub const PHASE_INVERT_PARAM: usize = AUTO_GAIN_TARGET_PARAM + 1;
 pub const MONO_PARAM: usize = PHASE_INVERT_PARAM + 1;
+pub const PROCESSING_MODE_PARAM: usize = MONO_PARAM + 1;
 
 static EQ_PARAM_INFOS: OnceLock<&'static [LimitsInfo]> = OnceLock::new();
 
@@ -393,6 +395,18 @@ pub fn eq_param_infos() -> &'static [LimitsInfo] {
             0.0,
             SmoothingStyle::None,
             LimitsFlags::AUTOMATABLE,
+        ));
+        infos.push(LimitsInfo::new(
+            "processing_mode",
+            "Processing Mode",
+            "Mode",
+            "",
+            ParamRange::Enum {
+                variants: PROCESSING_MODE_VARIANTS,
+            },
+            0.0,
+            SmoothingStyle::None,
+            LimitsFlags::AUTOMATABLE.union(LimitsFlags::STEPPED),
         ));
 
         Box::leak(infos.into_boxed_slice())

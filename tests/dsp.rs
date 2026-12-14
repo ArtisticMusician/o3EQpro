@@ -883,3 +883,83 @@ fn linear_phase_dynamic_cut_band_does_not_double_apply() {
         "dynamic linear cut double-applies: expected ~12 dB/oct, got {slope:.3}"
     );
 }
+
+#[test]
+fn natural_phase_matches_analog_response_and_allocates_zero_in_process() {
+    use o3eq::params::PROCESSING_MODE_PARAM;
+
+    const SR: f64 = 44_100.0;
+    const BLOCK: usize = 512;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(SR, BLOCK);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(PROCESSING_MODE_PARAM, 1.0).unwrap(); // Natural Phase
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 0.0).unwrap(); // Bell
+        p.set_plain(band_param(0, BandField::Frequency), 15_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 24.0).unwrap();
+        p.set_plain(band_param(0, BandField::Q), 1.0).unwrap();
+    }
+
+    // Theoretical analog peaking response at 18 kHz for f0=15kHz, +24 dB, Q=1.0
+    let f = 18_000.0_f64;
+    let a = 10.0_f64.powf(24.0 / 40.0);
+    let w = TAU * f;
+    let w0 = TAU * 15_000.0;
+    let d = w0 * w0 - w * w;
+    let num_re = d;
+    let num_im = w * (w0 * a / 1.0);
+    let den_re = d;
+    let den_im = w * (w0 / a);
+    let mag_sq = (num_re * num_re + num_im * num_im) / (den_re * den_re + den_im * den_im);
+    let analog_db_18k = 10.0 * mag_sq.log10();
+
+    let measured_18k = measure_sine_db(&mut adapter, f, SR);
+    assert!(
+        (measured_18k - analog_db_18k).abs() < 0.6,
+        "Natural Phase 18 kHz measured={measured_18k:.3} dB vs analog={analog_db_18k:.3} dB"
+    );
+
+    // Zero allocations during Natural Phase processing and mode switching
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    for i in 0..BLOCK {
+        let s = (0.2 * (TAU * 1_000.0 * i as f64 / SR).sin()) as f32;
+        in_l[i] = s;
+        in_r[i] = s;
+    }
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+
+    let ((), allocs) = allocations_during(|| {
+        for _ in 0..16 {
+            adapter.process_slices(
+                &[&in_l[..], &in_r[..]],
+                &mut [&mut out_l[..], &mut out_r[..]],
+                BLOCK,
+                &transport,
+            );
+        }
+        adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, 0.0).unwrap();
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+        adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, 1.0).unwrap();
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+    });
+    assert_eq!(allocs, 0, "Natural Phase process/mode switch allocated {allocs} times");
+}

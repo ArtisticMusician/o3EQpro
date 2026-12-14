@@ -172,6 +172,29 @@ fn param_store_sets_gets_and_clamps_without_panicking() {
 }
 
 #[test]
+fn processing_mode_param_enum_and_clamping() {
+    use o3eq::params::{PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS};
+
+    let infos = eq_param_infos();
+    let info = &infos[PROCESSING_MODE_PARAM];
+    assert_eq!(info.id, "processing_mode");
+    assert_eq!(info.default_plain, 0.0);
+    match info.range {
+        ParamRange::Enum { variants } => assert_eq!(variants, PROCESSING_MODE_VARIANTS),
+        other => panic!("expected Enum range, got {other:?}"),
+    }
+
+    let store = ParamStore::new(infos);
+    assert_eq!(store.get_plain(PROCESSING_MODE_PARAM), Some(0.0));
+    store.set_plain(PROCESSING_MODE_PARAM, 1.0).unwrap();
+    assert_eq!(store.get_plain(PROCESSING_MODE_PARAM), Some(1.0));
+    store.set_plain(PROCESSING_MODE_PARAM, 5.0).unwrap();
+    assert_eq!(store.get_plain(PROCESSING_MODE_PARAM), Some(2.0));
+    store.set_plain(PROCESSING_MODE_PARAM, -1.0).unwrap();
+    assert_eq!(store.get_plain(PROCESSING_MODE_PARAM), Some(0.0));
+}
+
+#[test]
 fn eq_param_infos_returns_same_static_pointer() {
     let first = eq_param_infos();
     let second = eq_param_infos();

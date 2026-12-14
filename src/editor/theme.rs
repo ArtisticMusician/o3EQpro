@@ -193,6 +193,7 @@ pub fn pointer_in(ui: &ImContext, rect: Rect, overlay: bool, clip: Rect) -> bool
         let my = ui.input().mouse_y;
         // If any popup is open, don't let underlying controls react unless inside overlay
         ui.is_popup_open("eq_preset_popup")
+            || ui.is_popup_open("eq_proc_mode_popup")
             || ui.is_popup_open("eq_analyzer_popup")
             || ui.is_popup_open("eq_output_popup")
             || ui.is_popup_open("eq_shape_popup")
