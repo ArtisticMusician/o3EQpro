@@ -1921,3 +1921,38 @@ fn auto_threshold_hud_exports_preview() {
     click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_000.0), xf.db_to_y(4.0));
     write_argb_png(&preview_path("auto_threshold_hud.png"), 1060, 580, engine.framebuffer());
 }
+
+#[test]
+fn spectrum_grab_highlights_peaks_and_exports_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let mut in_l = [0.0_f32; 512];
+    let mut in_r = [0.0_f32; 512];
+    let mut out_l = [0.0_f32; 512];
+    let mut out_r = [0.0_f32; 512];
+    let transport = TransportInfo::default();
+    for b in 0..8 {
+        for i in 0..512 {
+            let s = (0.4 * (TAU * 1_200.0 * (b * 512 + i) as f64 / 48_000.0).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    // Open Analyzer popover and click Peak Grab button
+    let ana_r = EqEditor::analyzer_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), ana_r.x + ana_r.w * 0.5, ana_r.y + ana_r.h * 0.5);
+    // coll_r + 5 + 34/2 = pop_r.x + 10 + 34 + 5 + 17 = ana_r.x + 66, by = ana_r.y - 60 + 11 = ana_r.y - 49
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), ana_r.x + 66.0, ana_r.y - 49.0);
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+    write_argb_png(&preview_path("spectrum_grab_active.png"), 1060, 580, engine.framebuffer());
+}

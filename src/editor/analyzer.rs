@@ -6,7 +6,7 @@ use o3crust::imgui::graph_widgets::{
 use o3crust::imgui::layout::Rect;
 use o3crust::imgui::widgets::{EditorKey, ImContext};
 use o3crust::svg::raster::Color;
-use o3dsp::synthesis::filters::fit_eq_sketch;
+use o3dsp::synthesis::filters::{fit_eq_sketch, peak_to_filter};
 
 use crate::params::{BAND_SHAPE_VARIANTS, BandField, EQ_BANDS, band_param};
 use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary, PEER_BINS, peer_color};
@@ -727,6 +727,35 @@ impl EqEditor {
                 self.sketch_points.push((f, g));
             }
         } else if self.peak_grab_mode && !pointer_blocked {
+            // Highlight top spectral peaks with glowing gold markers
+            let mags = &self.spectrum_trace.smoothed_db;
+            if mags.len() == self.curve_freqs.len() {
+                for i in 2..(mags.len() - 2) {
+                    let v = mags[i];
+                    if v > -60.0
+                        && v >= mags[i - 1]
+                        && v >= mags[i + 1]
+                        && v > mags[i - 2] + 3.0
+                        && v > mags[i + 2] + 3.0
+                    {
+                        let px = xf.freq_to_x(self.curve_freqs[i]);
+                        let t = ((v - self.spectrum_cfg.min_db)
+                            / (self.spectrum_cfg.max_db - self.spectrum_cfg.min_db).max(1.0))
+                        .clamp(0.0, 1.0);
+                        let py = xf.inner_rect.bottom() - t * xf.inner_rect.h;
+                        push_cmd(
+                            ui,
+                            false,
+                            DrawCmd::FilledRoundedRect {
+                                rect: Rect::new(px - 3.5, py - 3.5, 7.0, 7.0),
+                                radius: 3.5,
+                                color: with_alpha(ACCENT_GOLD, 210),
+                                clip: inner_clip,
+                            },
+                        );
+                    }
+                }
+            }
             if let Some(grab) = ui.spectrum_peak_grab(
                 "eq_peak_grab",
                 &xf,
@@ -737,13 +766,22 @@ impl EqEditor {
             ) {
                 if grab.committed {
                     if let Some(b) = self.add_band(params) {
+                        let fitted = peak_to_filter(
+                            &self.curve_freqs,
+                            &self.spectrum_trace.smoothed_db,
+                            grab.freq_hz,
+                            grab.gain_db,
+                        );
                         self.commit_instant_raw(params, band_param(b, BandField::Enabled), 1.0);
                         self.commit_instant_raw(
                             params,
                             band_param(b, BandField::Frequency),
-                            grab.freq_hz as f32,
+                            fitted.map_or(grab.freq_hz as f32, |fb| fb.frequency_hz),
                         );
                         self.commit_instant_raw(params, band_param(b, BandField::Gain), grab.gain_db);
+                        if let Some(fb) = fitted {
+                            self.commit_instant_raw(params, band_param(b, BandField::Q), fb.q);
+                        }
                         self.record_user_snapshot();
                     }
                 }
