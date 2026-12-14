@@ -180,6 +180,9 @@ pub struct EqEditor {
     show_param_display: bool,
     show_curve_preview: bool,
 
+    // Interactive Help
+    help_quick_ref_open: bool,
+
     grip_state: ResizeGripState,
 }
 
@@ -319,6 +322,13 @@ impl EqEditor {
     pub fn range_pill_rect_for(w: f32, h: f32) -> Rect {
         let pr = Self::plot_rect_for(w, h);
         Rect::new(pr.right() - 56.0, pr.y + 4.0, 52.0, 16.0)
+    }
+
+    pub fn help_btn_rect_for(w: f32, h: f32) -> Rect {
+        let preset_r = Self::preset_btn_rect_for(w);
+        let next_right = preset_r.right() + 24.0;
+        let exp_r = Self::resize_btn_rect_for(w, h);
+        Rect::new((next_right + 18.0).min(exp_r.x - 42.0), 6.0, 34.0, 22.0)
     }
 
     pub fn bottom_tray_rect_for(w: f32, h: f32) -> Rect {
@@ -550,6 +560,7 @@ impl EqEditor {
             auto_adjust_range: prefs.auto_adjust_range,
             show_param_display: prefs.show_param_display,
             show_curve_preview: prefs.show_curve_preview,
+            help_quick_ref_open: false,
             grip_state: ResizeGripState::default(),
         }
     }
@@ -870,6 +881,8 @@ impl EqEditor {
             || ui.is_popup_open("eq_midi_popup")
             || ui.is_popup_open("eq_resize_popup")
             || ui.is_popup_open("eq_range_popup")
+            || ui.is_popup_open("eq_help_popup")
+            || self.help_quick_ref_open
     }
 
     fn sync_ui_curves(&mut self, params: &dyn ParamHost) {

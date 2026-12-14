@@ -2133,3 +2133,25 @@ fn display_range_popup_auto_range_and_preview() {
 
     o3eq::shared::UiPreferences::update(|p| *p = Default::default());
 }
+
+#[test]
+fn help_popup_and_quick_reference_exports_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+
+    let help_r = EqEditor::help_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), help_r.x + help_r.w * 0.5, help_r.y + help_r.h * 0.5);
+    write_argb_png(&preview_path("help_menu.png"), 1060, 580, engine.framebuffer());
+
+    // Click "Quick Reference & Shortcuts" (pop_r.y + 54 + 11 = help_r.bottom() + 65)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), help_r.x + 60.0, help_r.bottom() + 65.0);
+    write_argb_png(&preview_path("help_quick_ref.png"), 1060, 580, engine.framebuffer());
+}

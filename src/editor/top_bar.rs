@@ -415,14 +415,15 @@ impl EqEditor {
 
         // Right cluster: Help (right after preset next_r), Expand at far top-right
         let exp_r = Self::resize_btn_rect_for(w, h);
-        let help_r = Rect::new((next_r.right() + 18.0).min(exp_r.x - 42.0), 6.0, 34.0, 22.0);
+        let help_r = Self::help_btn_rect_for(w, h);
 
+        let help_open = ui.is_popup_open("eq_help_popup");
         let (help_clicked, _) = proq_button(
             ui,
             false,
             "eq_top_help",
             help_r,
-            self.tooltips_enabled,
+            help_open || self.tooltips_enabled || self.help_quick_ref_open,
             Some(Color::rgba(0, 0, 0, 0)),
             clip,
         );
@@ -433,11 +434,247 @@ impl EqEditor {
             11.0,
             help_r,
             "Help",
-            if self.tooltips_enabled { TEXT_PRIMARY } else { TEXT_DIM },
+            if help_open || self.help_quick_ref_open {
+                ACCENT_GOLD
+            } else if self.tooltips_enabled {
+                TEXT_PRIMARY
+            } else {
+                TEXT_DIM
+            },
             clip,
         );
         if help_clicked {
-            self.tooltips_enabled = !self.tooltips_enabled;
+            self.preset_browser_open = false;
+            ui.close_popup("eq_preset_popup");
+            ui.close_popup("eq_resize_popup");
+            if help_open {
+                ui.close_popup("eq_help_popup");
+            } else {
+                ui.open_popup("eq_help_popup");
+            }
+        }
+        if self.tooltips_enabled && !help_open {
+            ui.tooltip("eq_help_tip", help_r, "Help, Interactive Hints & Quick Reference");
+        }
+
+        if let Some(pop_r) = ui.begin_popup_sized("eq_help_popup", help_r, 212.0, 146.0) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                pop_r.x + 10.0,
+                pop_r.y + 8.0,
+                "Help & Info",
+                TEXT_MUTED,
+                pop_r,
+            );
+
+            let hints_r = Rect::new(pop_r.x + 6.0, pop_r.y + 28.0, pop_r.w - 12.0, 22.0);
+            let (hints_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_help_hints",
+                hints_r,
+                self.tooltips_enabled,
+                None,
+                pop_r,
+            );
+            if self.tooltips_enabled {
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(hints_r.x + 6.0, hints_r.y + 8.5, 5.0, 5.0),
+                        radius: 2.5,
+                        color: ACCENT_GOLD,
+                        clip: pop_r,
+                    },
+                );
+            }
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                10.5,
+                hints_r.x + 16.0,
+                hints_r.y + 4.0,
+                "Show Interactive Hints",
+                if self.tooltips_enabled { ACCENT_GOLD } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if hints_clicked {
+                self.tooltips_enabled = !self.tooltips_enabled;
+            }
+
+            let qref_r = Rect::new(pop_r.x + 6.0, pop_r.y + 54.0, pop_r.w - 12.0, 22.0);
+            let (qref_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_help_qref",
+                qref_r,
+                self.help_quick_ref_open,
+                None,
+                pop_r,
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                qref_r.x + 16.0,
+                qref_r.y + 4.0,
+                "Quick Reference & Shortcuts",
+                if self.help_quick_ref_open { ACCENT_GOLD } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if qref_clicked {
+                self.help_quick_ref_open = !self.help_quick_ref_open;
+                ui.close_popup("eq_help_popup");
+            }
+
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::Line {
+                    x0: pop_r.x + 8.0,
+                    y0: pop_r.y + 82.0,
+                    x1: pop_r.right() - 8.0,
+                    y1: pop_r.y + 82.0,
+                    thickness: 1.0,
+                    color: Color::rgba(255, 255, 255, 16),
+                    clip: pop_r,
+                },
+            );
+
+            let lat_smpl = self.latency_snapshot.samples();
+            let sr = self.ui_chain_sr.max(44_100.0);
+            let lat_ms = (lat_smpl as f32 / sr) * 1_000.0;
+            let midi_count = self
+                .shared_state
+                .lock()
+                .map(|st| st.control().bindings().len())
+                .unwrap_or(0);
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                9.5,
+                pop_r.x + 10.0,
+                pop_r.y + 90.0,
+                "o3EQpro v0.1.0",
+                TEXT_PRIMARY,
+                pop_r,
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                9.5,
+                pop_r.x + 10.0,
+                pop_r.y + 107.0,
+                &format!("Bands: {}/24  |  MIDI: {}", self.active_band_indices.len(), midi_count),
+                TEXT_MUTED,
+                pop_r,
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                9.5,
+                pop_r.x + 10.0,
+                pop_r.y + 124.0,
+                &format!("Latency: {} smpl ({:.1} ms)", lat_smpl, lat_ms),
+                TEXT_MUTED,
+                pop_r,
+            );
+            ui.end_popup();
+        }
+
+        if self.help_quick_ref_open {
+            if ui.input().keys_pressed.contains(&EditorKey::Escape) {
+                self.help_quick_ref_open = false;
+            } else {
+                let cw = 468.0_f32.min(w - 32.0);
+                let ch = 282.0_f32.min(h - 48.0);
+                let card = Rect::new((w - cw) * 0.5, (h - ch) * 0.5, cw, ch);
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: card,
+                        radius: 8.0,
+                        color: Color::rgba(22, 22, 28, 246),
+                        clip: card,
+                    },
+                );
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::StrokedRoundedRect {
+                        rect: card,
+                        radius: 8.0,
+                        thickness: 1.2,
+                        color: BORDER_POPUP,
+                        clip: card,
+                    },
+                );
+                draw_text(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    12.5,
+                    card.x + 16.0,
+                    card.y + 12.0,
+                    "o3EQpro Quick Reference",
+                    ACCENT_GOLD,
+                    card,
+                );
+                let close_r = Rect::new(card.right() - 28.0, card.y + 10.0, 20.0, 20.0);
+                let (close_clicked, _) = proq_button(ui, true, "eq_help_qref_close", close_r, false, None, card);
+                draw_close_icon(ui, true, close_r, TEXT_MUTED, card);
+                if close_clicked {
+                    self.help_quick_ref_open = false;
+                }
+
+                let rows: [(&str, &str); 9] = [
+                    ("Double-click Canvas", "Create EQ band (auto-shape at edges)"),
+                    ("Drag Handle / Wheel", "Adjust Freq & Gain / Q bandwidth"),
+                    ("Alt+Drag / Shift+Drag", "Dynamic EQ range / Fine precision"),
+                    ("Right-click Band", "Shape, Slope, Placement & Speaker Matrix"),
+                    ("Bottom-Left Pencil", "EQ Sketch freehand curve drawing"),
+                    ("Analyzer -> Grab / Match", "Peak Grab & Spectrum EQ Match"),
+                    ("Bottom-Center Instance", "Multi-instance collision & EQ copy/paste"),
+                    ("Bottom-Right MIDI", "Arm HUD knobs for MIDI CC Learn"),
+                    ("Top-Right 30 dB / Expand", "Auto Range, HUD toggle & UI Scaling"),
+                ];
+                for (i, &(k, v)) in rows.iter().enumerate() {
+                    let ry = card.y + 42.0 + i as f32 * 25.0;
+                    draw_text(ui, true, fonts.semibold, 10.0, card.x + 16.0, ry, k, TEXT_PRIMARY, card);
+                    draw_text(ui, true, fonts.regular, 10.0, card.x + 186.0, ry, v, TEXT_MUTED, card);
+                }
+            }
         }
 
         let exp_open = ui.is_popup_open("eq_resize_popup");
