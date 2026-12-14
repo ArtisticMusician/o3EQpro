@@ -365,3 +365,24 @@ impl Default for AuditionState {
         Self::new()
     }
 }
+
+/// Process-wide live spectrum store per instance ID for cross-instance EQ Match.
+pub struct PeerExtrasRegistry;
+
+impl PeerExtrasRegistry {
+    fn map() -> &'static Mutex<std::collections::HashMap<u64, [f32; SPECTRUM_BINS]>> {
+        static MAP: std::sync::OnceLock<Mutex<std::collections::HashMap<u64, [f32; SPECTRUM_BINS]>>> =
+            std::sync::OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+    }
+
+    pub fn publish_spectrum(id: u64, bins: &[f32; SPECTRUM_BINS]) {
+        if let Ok(mut guard) = Self::map().lock() {
+            guard.insert(id, *bins);
+        }
+    }
+
+    pub fn read_spectrum(id: u64) -> Option<[f32; SPECTRUM_BINS]> {
+        Self::map().lock().ok().and_then(|g| g.get(&id).copied())
+    }
+}

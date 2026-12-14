@@ -598,7 +598,7 @@ impl EqEditor {
         }
 
         // Floating Analyzer Popover (Screenshot 4)
-        if let Some(pop_r) = ui.begin_popup_sized("eq_analyzer_popup", ana_r, 196.0, 174.0) {
+        if let Some(pop_r) = ui.begin_popup_sized("eq_analyzer_popup", ana_r, 196.0, 202.0) {
             push_cmd(
                 ui,
                 true,
@@ -756,7 +756,7 @@ impl EqEditor {
                 }
             }
 
-            let by = pop_r.bottom() - 32.0;
+            let by = pop_r.bottom() - 60.0;
             let coll_r = Rect::new(pop_r.x + 10.0, by, 34.0, 22.0);
             let grab_r = Rect::new(coll_r.right() + 5.0, by, 34.0, 22.0);
             let frz_r = Rect::new(grab_r.right() + 5.0, by, pop_r.right() - grab_r.right() - 15.0, 22.0);
@@ -871,7 +871,209 @@ impl EqEditor {
                 self.spectrum_cfg.freeze = !self.spectrum_cfg.freeze;
             }
 
+            let match_btn_r = Rect::new(pop_r.x + 10.0, pop_r.bottom() - 32.0, pop_r.w - 20.0, 22.0);
+            let (match_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_ana_eq_match",
+                match_btn_r,
+                self.eq_match_open,
+                Some(SURFACE_CONTROL),
+                pop_r,
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: match_btn_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: Color::rgba(76, 75, 92, 180),
+                    clip: pop_r,
+                },
+            );
+            draw_text_centered(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                match_btn_r,
+                "EQ Match...",
+                ACCENT_GOLD,
+                pop_r,
+            );
+            if match_clicked {
+                self.eq_match_open = true;
+                ui.close_popup("eq_analyzer_popup");
+                ui.open_popup("eq_match_popup");
+            }
+
             ui.end_popup();
+        }
+
+        // Floating EQ Match Panel (only when Analyzer popup is closed so they never overlap)
+        if self.eq_match_open && !ui.is_popup_open("eq_analyzer_popup") {
+            if let Some(pop_r) = ui.begin_popup_sized("eq_match_popup", ana_r, 236.0, 182.0) {
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: pop_r,
+                        radius: 7.0,
+                        color: SURFACE_POPUP,
+                        clip: pop_r,
+                    },
+                );
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::StrokedRoundedRect {
+                        rect: pop_r,
+                        radius: 7.0,
+                        thickness: 1.0,
+                        color: BORDER_POPUP,
+                        clip: pop_r,
+                    },
+                );
+                draw_text(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    11.0,
+                    pop_r.x + 12.0,
+                    pop_r.y + 10.0,
+                    "EQ MATCH",
+                    ACCENT_GOLD,
+                    pop_r,
+                );
+                draw_text(
+                    ui,
+                    true,
+                    fonts.regular,
+                    9.5,
+                    pop_r.x + 12.0,
+                    pop_r.y + 30.0,
+                    &format!("Ref: {}", self.match_ref_label),
+                    TEXT_PRIMARY,
+                    pop_r,
+                );
+                let rec_in_r = Rect::new(pop_r.x + 12.0, pop_r.y + 50.0, 102.0, 22.0);
+                let rec_ref_r = Rect::new(rec_in_r.right() + 8.0, pop_r.y + 50.0, 102.0, 22.0);
+                let (ri_clk, _) = proq_button(
+                    ui,
+                    true,
+                    "eq_match_rec_in",
+                    rec_in_r,
+                    self.match_recording_input,
+                    Some(SURFACE_CONTROL),
+                    pop_r,
+                );
+                draw_text_centered(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    9.5,
+                    rec_in_r,
+                    if self.match_recording_input { "Stop Input" } else { "Rec Input" },
+                    if self.match_recording_input { ACCENT_RED } else { TEXT_PRIMARY },
+                    pop_r,
+                );
+                if ri_clk {
+                    if !self.match_recording_input {
+                        self.match_input_acc.reset();
+                    }
+                    self.match_recording_input = !self.match_recording_input;
+                }
+                let (rr_clk, _) = proq_button(
+                    ui,
+                    true,
+                    "eq_match_rec_ref",
+                    rec_ref_r,
+                    self.match_recording_ref,
+                    Some(SURFACE_CONTROL),
+                    pop_r,
+                );
+                draw_text_centered(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    9.5,
+                    rec_ref_r,
+                    if self.match_recording_ref { "Stop Ref" } else { "Rec Ref" },
+                    if self.match_recording_ref { ACCENT_CYAN } else { TEXT_PRIMARY },
+                    pop_r,
+                );
+                if rr_clk {
+                    if !self.match_recording_ref {
+                        self.match_ref_acc.reset();
+                    }
+                    self.match_recording_ref = !self.match_recording_ref;
+                }
+
+                let bands_r = Rect::new(pop_r.x + 12.0, pop_r.y + 82.0, 102.0, 22.0);
+                let amt_r = Rect::new(bands_r.right() + 8.0, pop_r.y + 82.0, 102.0, 22.0);
+                let (b_clk, _) = proq_button(ui, true, "eq_match_bands", bands_r, false, Some(SURFACE_CONTROL), pop_r);
+                draw_text_centered(
+                    ui,
+                    true,
+                    fonts.regular,
+                    9.5,
+                    bands_r,
+                    &format!("Bands: {}", self.match_band_count),
+                    TEXT_PRIMARY,
+                    pop_r,
+                );
+                if b_clk {
+                    self.match_band_count = match self.match_band_count {
+                        4 => 8,
+                        8 => 12,
+                        12 => 18,
+                        _ => 4,
+                    };
+                }
+                let (a_clk, _) = proq_button(ui, true, "eq_match_amt", amt_r, false, Some(SURFACE_CONTROL), pop_r);
+                draw_text_centered(
+                    ui,
+                    true,
+                    fonts.regular,
+                    9.5,
+                    amt_r,
+                    &format!("Amount: {:.0}%", self.match_amount * 100.0),
+                    TEXT_PRIMARY,
+                    pop_r,
+                );
+                if a_clk {
+                    self.match_amount = if self.match_amount >= 0.95 {
+                        0.5
+                    } else if self.match_amount >= 0.45 {
+                        0.75
+                    } else {
+                        1.0
+                    };
+                }
+
+                let apply_r = Rect::new(pop_r.x + 12.0, pop_r.bottom() - 34.0, pop_r.w - 24.0, 24.0);
+                let (ap_clk, _) = proq_button(
+                    ui,
+                    true,
+                    "eq_match_apply",
+                    apply_r,
+                    false,
+                    Some(Color::rgba(64, 54, 30, 255)),
+                    pop_r,
+                );
+                draw_text_centered(ui, true, fonts.semibold, 10.5, apply_r, "Match", ACCENT_GOLD, pop_r);
+                if ap_clk {
+                    self.match_recording_input = false;
+                    self.match_recording_ref = false;
+                    let _ = self.apply_eq_match(params);
+                    self.eq_match_open = false;
+                    ui.close_popup("eq_match_popup");
+                }
+                ui.end_popup();
+            } else {
+                self.eq_match_open = false;
+            }
         }
     }
 

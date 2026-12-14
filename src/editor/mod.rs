@@ -19,14 +19,15 @@ use o3crust::imgui::widgets::{ImContext, WidgetId};
 use o3crust::instance_registry::InstanceRegistry;
 use o3crust::params::{LimitsInfo, ParamStore};
 use o3dsp::synthesis::filters::{
-    ChannelPlacement, FilterChain, FilterShape, SketchBand, fit_eq_sketch,
+    ChannelPlacement, FilterChain, FilterShape, SketchBand, SpectrumAccumulator,
+    analyze_audio_buffer_spectrum, compute_eq_match, fit_eq_sketch,
 };
 use o3dsp::synthesis::spectral::log_spectrum::SpectrumFeed;
 
 use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM, band_param};
 use crate::shared::{
     AuditionState, CollisionSummary, CurveSnapshot, InstanceSharedState, LatencySnapshot,
-    MeterSnapshot, PEER_BINS, SPECTRUM_BINS, compute_collisions,
+    MeterSnapshot, PEER_BINS, PeerExtrasRegistry, SPECTRUM_BINS, compute_collisions,
 };
 use crate::state::EqState;
 use theme::{FontSet, PROQ_THEME, ensure_fonts};
@@ -146,6 +147,19 @@ pub struct EqEditor {
     focused_peer: Option<u64>,
     name_edit: TextEdit,
     last_committed_name: String,
+
+    // EQ Match
+    eq_match_open: bool,
+    match_ref_peer: Option<u64>,
+    match_ref_label: String,
+    match_ref_spectrum: [f32; SPECTRUM_BINS],
+    match_has_ref: bool,
+    match_input_acc: SpectrumAccumulator,
+    match_ref_acc: SpectrumAccumulator,
+    match_recording_input: bool,
+    match_recording_ref: bool,
+    match_band_count: usize,
+    match_amount: f32,
 
     grip_state: ResizeGripState,
 }
@@ -480,6 +494,17 @@ impl EqEditor {
             focused_peer: None,
             name_edit,
             last_committed_name: initial_name,
+            eq_match_open: false,
+            match_ref_peer: None,
+            match_ref_label: "None".to_string(),
+            match_ref_spectrum: [-144.0; SPECTRUM_BINS],
+            match_has_ref: false,
+            match_input_acc: SpectrumAccumulator::new(SPECTRUM_BINS),
+            match_ref_acc: SpectrumAccumulator::new(SPECTRUM_BINS),
+            match_recording_input: false,
+            match_recording_ref: false,
+            match_band_count: 8,
+            match_amount: 1.0,
             grip_state: ResizeGripState::default(),
         }
     }
@@ -627,6 +652,106 @@ impl EqEditor {
         self.sketch_preview.clear();
     }
 
+    pub fn set_match_reference_spectrum(&mut self, label: &str, spec: &[f32]) {
+        let n = self.match_ref_spectrum.len().min(spec.len());
+        self.match_ref_spectrum[..n].copy_from_slice(&spec[..n]);
+        self.match_ref_label = label.to_string();
+        self.match_has_ref = true;
+    }
+
+    pub fn load_match_reference_wav_bytes(&mut self, label: &str, bytes: &[u8]) -> bool {
+        let decoded = match o3dsp::audio::wav::decode(bytes)
+            .or_else(|_| o3dsp::audio::aiff::decode(bytes))
+        {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let Some(ch0) = decoded.channels().first() else {
+            return false;
+        };
+        let spec = analyze_audio_buffer_spectrum(ch0, decoded.sample_rate(), &self.curve_freqs);
+        self.set_match_reference_spectrum(label, &spec);
+        true
+    }
+
+    pub fn load_match_reference_file(&mut self, path: &std::path::Path) -> bool {
+        let Ok(bytes) = std::fs::read(path) else {
+            return false;
+        };
+        let label = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Audio File");
+        self.load_match_reference_wav_bytes(label, &bytes)
+    }
+
+    pub fn apply_eq_match(&mut self, params: &dyn ParamHost) -> usize {
+        let mut inp_db = [-144.0_f32; SPECTRUM_BINS];
+        if self.match_input_acc.frame_count() > 0 {
+            self.match_input_acc.averaged_db(&mut inp_db);
+        } else {
+            inp_db.copy_from_slice(&self.spectrum_raw);
+        }
+
+        let mut ref_db = [-144.0_f32; SPECTRUM_BINS];
+        if let Some(pid) = self.match_ref_peer {
+            if let Some(live) = PeerExtrasRegistry::read_spectrum(pid) {
+                ref_db = live;
+            } else if self.match_has_ref {
+                ref_db = self.match_ref_spectrum;
+            }
+        } else if self.match_ref_acc.frame_count() > 0 {
+            self.match_ref_acc.averaged_db(&mut ref_db);
+        } else if self.match_has_ref {
+            ref_db = self.match_ref_spectrum;
+        } else {
+            return 0;
+        }
+
+        let active_count = self.band_present.iter().filter(|&&p| p).count();
+        let avail = MAX_ACTIVE_BANDS.saturating_sub(active_count);
+        let target_n = self.match_band_count.clamp(1, avail.max(1)).min(avail);
+        if target_n == 0 {
+            return 0;
+        }
+        let res = compute_eq_match(
+            &inp_db,
+            &ref_db,
+            &self.curve_freqs,
+            self.ui_chain_sr,
+            target_n,
+            self.match_amount,
+        );
+        let mut created = 0usize;
+        let mut last_slot = None;
+        for fb in res.bands {
+            let Some(slot) = (0..EQ_BANDS).find(|&b| !self.band_present[b]) else {
+                break;
+            };
+            self.band_present[slot] = true;
+            let shape_idx = FilterShape::ALL
+                .iter()
+                .position(|&s| s == fb.shape)
+                .unwrap_or(0) as f32;
+            self.commit_instant_raw(params, band_param(slot, BandField::Enabled), 1.0);
+            self.commit_instant_raw(params, band_param(slot, BandField::Shape), shape_idx);
+            self.commit_instant_raw(
+                params,
+                band_param(slot, BandField::Frequency),
+                fb.frequency_hz,
+            );
+            self.commit_instant_raw(params, band_param(slot, BandField::Gain), fb.gain_db);
+            self.commit_instant_raw(params, band_param(slot, BandField::Q), fb.q);
+            created += 1;
+            last_slot = Some(slot);
+        }
+        if let Some(slot) = last_slot {
+            self.select_only_band(slot);
+            self.record_user_snapshot();
+        }
+        created
+    }
+
     #[inline]
     pub(crate) fn any_popup_open(&self, ui: &ImContext) -> bool {
         self.output_popover_open
@@ -634,6 +759,7 @@ impl EqEditor {
             || ui.is_popup_open("eq_proc_mode_popup")
             || ui.is_popup_open("eq_char_mode_popup")
             || ui.is_popup_open("eq_analyzer_popup")
+            || ui.is_popup_open("eq_match_popup")
             || ui.is_popup_open("eq_shape_popup")
             || ui.is_popup_open("eq_slope_popup")
             || ui.is_popup_open("eq_placement_popup")
@@ -811,6 +937,19 @@ impl PluginEditor for EqEditor {
         // Spectrum feeds (Pre + Post)
         let _ = self.feed_pre.read_into(&mut self.spectrum_raw_pre);
         let _ = self.feed.read_into(&mut self.spectrum_raw);
+        PeerExtrasRegistry::publish_spectrum(self.instance_shared.id(), &self.spectrum_raw);
+        if self.match_recording_input {
+            self.match_input_acc.push_db(&self.spectrum_raw);
+        }
+        if self.match_recording_ref {
+            if let Some(pid) = self.match_ref_peer {
+                if let Some(live) = PeerExtrasRegistry::read_spectrum(pid) {
+                    self.match_ref_acc.push_db(&live);
+                }
+            } else {
+                self.match_ref_acc.push_db(&self.spectrum_raw);
+            }
+        }
         let dt = ui.input().delta_time.max(1.0 / 60.0);
         self.spectrum_cfg.min_db = -ANALYZER_RANGE_DB[self.analyzer_range_idx];
         self.spectrum_cfg.release_db_per_sec = ANALYZER_SPEED_DB_S[self.analyzer_speed_idx];

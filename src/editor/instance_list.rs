@@ -5,7 +5,7 @@ use o3crust::imgui::widgets::{EditorKey, ImContext, widget_id};
 use o3crust::svg::raster::Color;
 
 use crate::params::{BandField, band_param};
-use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary};
+use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary, PeerExtrasRegistry};
 
 use super::sprites::sprites;
 use super::theme::{
@@ -157,6 +157,38 @@ impl EqEditor {
                         self.focused_peer = None;
                     } else {
                         self.focused_peer = Some(*peer_id);
+                    }
+                }
+                if self.instance_zoom >= 0.35 {
+                    let m_r = Rect::new(card_r.x + 12.0, card_r.y + 8.0, 54.0, 18.0);
+                    let (m_clk, _) = proq_button(
+                        ui,
+                        false,
+                        &format!("eq_ic_match_{}", peer_id),
+                        m_r,
+                        false,
+                        Some(Color::rgba(40, 39, 52, 235)),
+                        list_clip,
+                    );
+                    draw_text_centered(
+                        ui,
+                        false,
+                        fonts.semibold,
+                        8.5,
+                        m_r,
+                        "Match",
+                        ACCENT_GOLD,
+                        list_clip,
+                    );
+                    if m_clk {
+                        self.match_ref_peer = Some(*peer_id);
+                        self.match_ref_label = peer_name.clone();
+                        if let Some(live) = PeerExtrasRegistry::read_spectrum(*peer_id) {
+                            self.set_match_reference_spectrum(peer_name, &live);
+                        }
+                        self.eq_match_open = true;
+                        self.instance_view_open = false;
+                        ui.open_popup("eq_match_popup");
                     }
                 }
             }

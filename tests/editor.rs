@@ -1709,3 +1709,79 @@ fn free_sidechain_hud_and_momentary_audition_export_previews() {
         engine.framebuffer(),
     );
 }
+
+#[test]
+fn eq_match_from_wav_and_analyzer_panel_creates_editable_bands() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    // Feed 500 Hz input so post-spectrum is populated
+    let mut in_l = [0.0_f32; 512];
+    let mut in_r = [0.0_f32; 512];
+    let mut out_l = [0.0_f32; 512];
+    let mut out_r = [0.0_f32; 512];
+    let transport = TransportInfo::default();
+    for b in 0..8 {
+        for i in 0..512 {
+            let s = (0.3 * (TAU * 500.0 * (b * 512 + i) as f64 / 48_000.0).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    }
+
+    // Build an in-memory 2.5 kHz WAV reference
+    let sr = 48_000u32;
+    let frames = 4096usize;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        let s = (0.5 * (TAU * 2_500.0 * i as f64 / sr as f64).sin()) as f32;
+        pcm.extend_from_slice(&((s * 32767.0) as i16).to_le_bytes());
+    }
+    let data_len = pcm.len() as u32;
+    let mut wav_bytes = Vec::new();
+    wav_bytes.extend_from_slice(b"RIFF");
+    wav_bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    wav_bytes.extend_from_slice(b"WAVEfmt ");
+    wav_bytes.extend_from_slice(&16u32.to_le_bytes());
+    wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&1u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&sr.to_le_bytes());
+    wav_bytes.extend_from_slice(&(sr * 2).to_le_bytes());
+    wav_bytes.extend_from_slice(&2u16.to_le_bytes());
+    wav_bytes.extend_from_slice(&16u16.to_le_bytes());
+    wav_bytes.extend_from_slice(b"data");
+    wav_bytes.extend_from_slice(&data_len.to_le_bytes());
+    wav_bytes.extend_from_slice(&pcm);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut eq_ed = EqEditor::new(
+        Arc::clone(adapter.plugin().spectrum_feed()),
+        Arc::clone(adapter.plugin().pre_spectrum_feed()),
+        Arc::clone(adapter.plugin().meter_snapshot()),
+        Arc::clone(adapter.plugin().curve_snapshot()),
+        Arc::clone(adapter.plugin().latency_snapshot()),
+        Arc::clone(adapter.plugin().audition_state()),
+        o3eq::shared::InstanceSharedState::new(adapter.plugin().instance_id(), "Test").into(),
+        Arc::clone(adapter.plugin().shared_state()),
+        adapter.plugin().params().clone(),
+        *adapter.plugin().curve_freqs(),
+        eq_param_infos(),
+    );
+    assert!(eq_ed.load_match_reference_wav_bytes("VocalRef.wav", &wav_bytes));
+
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    // Open Analyzer popover, click "EQ Match..."
+    let ana_r = EqEditor::analyzer_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, &mut eq_ed, bridge.as_ref(), ana_r.x + ana_r.w * 0.5, ana_r.y + ana_r.h * 0.5);
+    let match_btn_x = (ana_r.x + 196.0 * 0.5).min(1060.0 - 40.0);
+    let match_btn_y = ana_r.y - 20.0;
+    click_at(&mut engine, &mut eq_ed, bridge.as_ref(), match_btn_x, match_btn_y);
+    write_argb_png(&preview_path("eq_match_panel.png"), 1060, 580, engine.framebuffer());
+
+    let created = eq_ed.apply_eq_match(bridge.as_ref());
+    assert!(created >= 1, "expected >=1 EQ Match band, got {created}");
+}
