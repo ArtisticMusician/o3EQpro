@@ -171,6 +171,10 @@ pub struct EqEditor {
     midi_learn_active: bool,
     midi_armed_param_id: Option<String>,
 
+    // Interface scaling & Full-Screen
+    fullscreen_mode: bool,
+    pre_fullscreen_size: (u32, u32),
+
     grip_state: ResizeGripState,
 }
 
@@ -303,6 +307,10 @@ impl EqEditor {
         Rect::new(tray.right() - 25.0, tray.y + 3.0, 23.0, 20.0)
     }
 
+    pub fn resize_btn_rect_for(w: f32, _h: f32) -> Rect {
+        Rect::new(w - 28.0, 6.0, 22.0, 22.0)
+    }
+
     pub fn bottom_tray_rect_for(w: f32, h: f32) -> Rect {
         let y = (h - BOTTOM_BAR_H).max(TOP_BAR_H + 100.0);
         let side = ((w - 720.0) * 0.5).clamp(18.0, 152.0);
@@ -419,6 +427,8 @@ impl EqEditor {
             b.snap_ramp();
         }
 
+        let prefs = crate::shared::UiPreferences::get();
+
         Self {
             feed,
             feed_pre,
@@ -525,6 +535,8 @@ impl EqEditor {
             match_amount: 1.0,
             midi_learn_active: false,
             midi_armed_param_id: None,
+            fullscreen_mode: prefs.fullscreen,
+            pre_fullscreen_size: prefs.preferred_size,
             grip_state: ResizeGripState::default(),
         }
     }
@@ -843,6 +855,7 @@ impl EqEditor {
             || ui.is_popup_open("eq_placement_popup")
             || ui.is_popup_open("eq_band_ctx")
             || ui.is_popup_open("eq_midi_popup")
+            || ui.is_popup_open("eq_resize_popup")
     }
 
     fn sync_ui_curves(&mut self, params: &dyn ParamHost) {

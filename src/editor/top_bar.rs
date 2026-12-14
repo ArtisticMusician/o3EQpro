@@ -5,7 +5,7 @@ use o3crust::imgui::layout::Rect;
 use o3crust::imgui::widgets::{EditorKey, ImContext, widget_id};
 use o3crust::svg::raster::Color;
 
-use crate::shared::CollisionSummary;
+use crate::shared::{CollisionSummary, UiPreferences};
 
 use super::sprites::sprites;
 use super::theme::{
@@ -414,7 +414,7 @@ impl EqEditor {
         }
 
         // Right cluster: Help (right after preset next_r), Expand at far top-right
-        let exp_r = Rect::new(w - 28.0, 6.0, 22.0, 22.0);
+        let exp_r = Self::resize_btn_rect_for(w, h);
         let help_r = Rect::new((next_r.right() + 18.0).min(exp_r.x - 42.0), 6.0, 34.0, 22.0);
 
         let (help_clicked, _) = proq_button(
@@ -440,25 +440,189 @@ impl EqEditor {
             self.tooltips_enabled = !self.tooltips_enabled;
         }
 
+        let exp_open = ui.is_popup_open("eq_resize_popup");
         let (exp_clicked, _) = proq_button(
             ui,
             false,
             "eq_top_resize",
             exp_r,
-            false,
+            exp_open || self.fullscreen_mode,
             Some(Color::rgba(0, 0, 0, 0)),
             clip,
         );
-        draw_expand_icon(ui, false, exp_r, TEXT_MUTED, clip);
+        draw_expand_icon(
+            ui,
+            false,
+            exp_r,
+            if exp_open || self.fullscreen_mode { ACCENT_GOLD } else { TEXT_MUTED },
+            clip,
+        );
         if exp_clicked {
-            let (nw, nh) = if w < 980.0 {
-                (1060, 580)
-            } else if w < 1200.0 {
-                (1280, 700)
+            self.preset_browser_open = false;
+            ui.close_popup("eq_preset_popup");
+            ui.close_popup("eq_help_popup");
+            if exp_open {
+                ui.close_popup("eq_resize_popup");
             } else {
-                (900, 520)
-            };
-            params.request_resize(nw, nh);
+                ui.open_popup("eq_resize_popup");
+            }
+        }
+        if self.tooltips_enabled && !exp_open {
+            ui.tooltip("eq_resize_tip", exp_r, "Interface Size & Full Screen");
+        }
+
+        if let Some(pop_r) = ui.begin_popup_sized("eq_resize_popup", exp_r, 164.0, 186.0) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.0,
+                pop_r.x + 10.0,
+                pop_r.y + 8.0,
+                "Interface Scaling",
+                TEXT_MUTED,
+                pop_r,
+            );
+            let presets: [(&str, u32, u32); 5] = [
+                ("Mini (760 x 460)", 760, 460),
+                ("Small (900 x 520)", 900, 520),
+                ("Medium (1060 x 580)", 1060, 580),
+                ("Large (1280 x 720)", 1280, 720),
+                ("XL (1440 x 820)", 1440, 820),
+            ];
+            for (idx, &(lbl, pw, ph)) in presets.iter().enumerate() {
+                let ir = Rect::new(pop_r.x + 6.0, pop_r.y + 26.0 + idx as f32 * 24.0, pop_r.w - 12.0, 22.0);
+                let is_cur = !self.fullscreen_mode
+                    && (w.round() as i32 - pw as i32).abs() <= 4
+                    && (h.round() as i32 - ph as i32).abs() <= 4;
+                let (clicked, _) = proq_button(
+                    ui,
+                    true,
+                    &format!("eq_scale_{idx}"),
+                    ir,
+                    is_cur,
+                    None,
+                    pop_r,
+                );
+                if is_cur {
+                    push_cmd(
+                        ui,
+                        true,
+                        DrawCmd::FilledRoundedRect {
+                            rect: Rect::new(ir.x + 6.0, ir.y + 8.5, 5.0, 5.0),
+                            radius: 2.5,
+                            color: ACCENT_GOLD,
+                            clip: pop_r,
+                        },
+                    );
+                }
+                draw_text(
+                    ui,
+                    true,
+                    fonts.regular,
+                    10.5,
+                    ir.x + 16.0,
+                    ir.y + 4.0,
+                    lbl,
+                    if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY },
+                    pop_r,
+                );
+                if clicked {
+                    self.fullscreen_mode = false;
+                    self.pre_fullscreen_size = (pw, ph);
+                    UiPreferences::update(|p| {
+                        p.preferred_size = (pw, ph);
+                        p.fullscreen = false;
+                    });
+                    params.request_resize(pw, ph);
+                    ui.close_popup("eq_resize_popup");
+                }
+            }
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::Line {
+                    x0: pop_r.x + 8.0,
+                    y0: pop_r.y + 150.0,
+                    x1: pop_r.right() - 8.0,
+                    y1: pop_r.y + 150.0,
+                    thickness: 1.0,
+                    color: Color::rgba(255, 255, 255, 16),
+                    clip: pop_r,
+                },
+            );
+            let fs_r = Rect::new(pop_r.x + 6.0, pop_r.y + 155.0, pop_r.w - 12.0, 24.0);
+            let (fs_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_scale_fullscreen",
+                fs_r,
+                self.fullscreen_mode,
+                None,
+                pop_r,
+            );
+            if self.fullscreen_mode {
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(fs_r.x + 6.0, fs_r.y + 9.5, 5.0, 5.0),
+                        radius: 2.5,
+                        color: ACCENT_GOLD,
+                        clip: pop_r,
+                    },
+                );
+            }
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                fs_r.x + 16.0,
+                fs_r.y + 5.0,
+                "Full Screen",
+                if self.fullscreen_mode { ACCENT_GOLD } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if fs_clicked {
+                if !self.fullscreen_mode {
+                    self.pre_fullscreen_size = (w.round().max(760.0) as u32, h.round().max(460.0) as u32);
+                    self.fullscreen_mode = true;
+                    UiPreferences::update(|p| p.fullscreen = true);
+                    params.request_resize(1920, 1080);
+                } else {
+                    self.fullscreen_mode = false;
+                    let (rw, rh) = self.pre_fullscreen_size;
+                    UiPreferences::update(|p| {
+                        p.fullscreen = false;
+                        p.preferred_size = (rw, rh);
+                    });
+                    params.request_resize(rw, rh);
+                }
+                ui.close_popup("eq_resize_popup");
+            }
+            ui.end_popup();
         }
 
         // Apply Undo / Redo / A/B / Copy
