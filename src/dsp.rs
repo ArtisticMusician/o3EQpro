@@ -7,7 +7,8 @@ use o3dsp::synthesis::filters::{
 };
 
 use crate::params::{
-    BandField, CHARACTER_MODE_PARAM, EQ_BANDS, PROCESSING_MODE_PARAM, band_param,
+    BandField, CHARACTER_MODE_PARAM, EQ_BANDS, LP_RESOLUTION_PARAM, PROCESSING_MODE_PARAM,
+    band_param,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -117,6 +118,14 @@ fn map_character_mode(idx: usize) -> CharacterMode {
     }
 }
 
+const LP_RESOLUTIONS: [LinearPhaseResolution; 5] = [
+    LinearPhaseResolution::Low,
+    LinearPhaseResolution::Medium,
+    LinearPhaseResolution::High,
+    LinearPhaseResolution::VeryHigh,
+    LinearPhaseResolution::Maximum,
+];
+
 #[inline]
 fn clamp_enum_idx(raw: f32, len: usize) -> usize {
     if raw.is_finite() && len > 0 {
@@ -132,7 +141,9 @@ pub struct EqDsp {
     chain: FilterChain,
     natural_chain: NaturalPhaseFilterChain,
     linear_source_chain: FilterChain,
-    linear_chain: LinearPhaseFilterChain,
+    linear_chains: [LinearPhaseFilterChain; 5],
+    lp_resolution_idx: usize,
+    effective_lp_resolution_idx: usize,
     spectral_bank: SpectralDynamicsBank,
     character: CharacterProcessor,
     processing_mode: ProcessingMode,
@@ -158,7 +169,13 @@ impl EqDsp {
             b.set_enabled(false);
             b.snap_ramp();
         }
-        let linear_chain = LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Medium);
+        let linear_chains = [
+            LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Low),
+            LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Medium),
+            LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::High),
+            LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::VeryHigh),
+            LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Maximum),
+        ];
         let spectral_bank = SpectralDynamicsBank::new(sample_rate, EQ_BANDS);
         let character = CharacterProcessor::new(sample_rate);
         let initial_lat = chain.latency_samples();
@@ -166,7 +183,9 @@ impl EqDsp {
             chain,
             natural_chain,
             linear_source_chain,
-            linear_chain,
+            linear_chains,
+            lp_resolution_idx: 1,
+            effective_lp_resolution_idx: 1,
             spectral_bank,
             character,
             processing_mode: ProcessingMode::ZeroLatency,
@@ -208,12 +227,20 @@ impl EqDsp {
             self.character_mode = char_mode;
             self.character.set_mode(char_mode);
         }
+        let lp_res_idx = clamp_enum_idx(
+            params.get_plain(LP_RESOLUTION_PARAM).unwrap_or(1.0),
+            5,
+        );
+        let lp_res_changed = !self.mode_initialized || lp_res_idx != self.lp_resolution_idx;
+        self.lp_resolution_idx = lp_res_idx;
 
         let audition_changed = self.audition_band != self.last_audition_band;
-        let mut any_changed = mode_changed || char_changed || audition_changed;
+        let mut any_changed = mode_changed || char_changed || lp_res_changed || audition_changed;
         let mut linear_needs_rebuild = false;
         let mut any_linear_enabled = false;
+        let mut any_dyn_or_spectral = false;
         let prev_has_linear = self.has_linear_bands;
+        let prev_eff_res = self.effective_lp_resolution_idx;
         let prev_has_spectral = self.has_spectral_bands;
 
         for i in 0..EQ_BANDS {
@@ -334,6 +361,9 @@ impl EqDsp {
             let is_linear = mode == ProcessingMode::LinearPhase || phase == 1 || spectral_active;
             if enabled && is_linear {
                 any_linear_enabled = true;
+            }
+            if enabled && dyn_enabled {
+                any_dyn_or_spectral = true;
             }
 
             let first = !applied.initialized;
@@ -598,15 +628,24 @@ impl EqDsp {
             self.spectral_bank.reset();
         }
         self.has_linear_bands = mode == ProcessingMode::LinearPhase || any_linear_enabled;
+        // Pro-Q 4 rule: Very High and Maximum are unavailable when Dynamic EQ or Spectral is active.
+        self.effective_lp_resolution_idx = if any_dyn_or_spectral {
+            self.lp_resolution_idx.min(2)
+        } else {
+            self.lp_resolution_idx
+        };
+        let eff_res_changed = self.effective_lp_resolution_idx != prev_eff_res;
         if self.has_linear_bands
             && (linear_needs_rebuild
                 || self.linear_dirty
+                || eff_res_changed
                 || (mode_changed && mode == ProcessingMode::LinearPhase))
         {
-            let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
+            let lc = &mut self.linear_chains[self.effective_lp_resolution_idx];
+            let _ = lc.sync_from_chain(&self.linear_source_chain);
             self.linear_dirty = false;
-            if !prev_has_linear {
-                self.linear_chain.reset();
+            if !prev_has_linear || eff_res_changed {
+                lc.reset();
             }
         }
 
@@ -623,7 +662,7 @@ impl EqDsp {
     #[inline]
     pub fn latency_samples(&self) -> usize {
         let lp_lat = if self.has_linear_bands {
-            self.linear_chain.latency_samples()
+            self.linear_chains[self.effective_lp_resolution_idx].latency_samples()
         } else {
             0
         };
@@ -650,12 +689,15 @@ impl EqDsp {
         let _ = self.chain.rebuild_for_sample_rate(sample_rate);
         self.natural_chain.rebuild_for_sample_rate(sample_rate);
         let _ = self.linear_source_chain.rebuild_for_sample_rate(sample_rate);
-        let _ = self.linear_chain.set_sample_rate(sample_rate);
+        for lc in &mut self.linear_chains {
+            let _ = lc.set_sample_rate(sample_rate);
+        }
         self.spectral_bank.set_sample_rate(sample_rate);
         self.character.set_sample_rate(sample_rate);
         if self.has_linear_bands {
             self.linear_dirty = true;
-            let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
+            let _ = self.linear_chains[self.effective_lp_resolution_idx]
+                .sync_from_chain(&self.linear_source_chain);
             self.linear_dirty = false;
         }
         let total_lat = self.latency_samples();
@@ -670,7 +712,9 @@ impl EqDsp {
         self.chain.reset();
         self.natural_chain.reset();
         self.linear_source_chain.reset();
-        self.linear_chain.reset();
+        for lc in &mut self.linear_chains {
+            lc.reset();
+        }
         self.spectral_bank.reset();
         self.character.reset();
     }
@@ -723,7 +767,7 @@ impl EqDsp {
             self.chain.process_block(left, right);
         }
         if self.has_linear_bands {
-            self.linear_chain.process_block(left, right);
+            self.linear_chains[self.effective_lp_resolution_idx].process_block(left, right);
         }
         if self.has_spectral_bands {
             self.spectral_bank.process_block(left, right);
@@ -775,7 +819,7 @@ impl EqDsp {
                 .process_block_with_sidechain(left, right, sc_left, sc_right);
         }
         if self.has_linear_bands {
-            self.linear_chain.process_block(left, right);
+            self.linear_chains[self.effective_lp_resolution_idx].process_block(left, right);
         }
         if self.has_spectral_bands {
             self.spectral_bank
@@ -793,7 +837,7 @@ impl EqDsp {
             self.chain.process_stereo(left, right)
         };
         let (l, r) = if self.has_linear_bands {
-            self.linear_chain.process_stereo(l, r)
+            self.linear_chains[self.effective_lp_resolution_idx].process_stereo(l, r)
         } else {
             (l, r)
         };
@@ -832,7 +876,17 @@ impl EqDsp {
 
     #[inline]
     pub fn linear_chain(&self) -> &LinearPhaseFilterChain {
-        &self.linear_chain
+        &self.linear_chains[self.effective_lp_resolution_idx]
+    }
+
+    #[inline]
+    pub fn lp_resolution(&self) -> LinearPhaseResolution {
+        LP_RESOLUTIONS[self.lp_resolution_idx]
+    }
+
+    #[inline]
+    pub fn effective_lp_resolution(&self) -> LinearPhaseResolution {
+        LP_RESOLUTIONS[self.effective_lp_resolution_idx]
     }
 
     #[inline]

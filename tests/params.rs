@@ -228,6 +228,27 @@ fn character_mode_param_enum_and_clamping() {
 }
 
 #[test]
+fn lp_resolution_param_enum_and_clamping() {
+    use o3eq::params::{LINEAR_PHASE_RES_VARIANTS, LP_RESOLUTION_PARAM};
+
+    let infos = eq_param_infos();
+    let info = &infos[LP_RESOLUTION_PARAM];
+    assert_eq!(info.id, "lp_resolution");
+    assert_eq!(info.default_plain, 1.0);
+    match info.range {
+        ParamRange::Enum { variants } => assert_eq!(variants, LINEAR_PHASE_RES_VARIANTS),
+        other => panic!("expected Enum range, got {other:?}"),
+    }
+
+    let store = ParamStore::new(infos);
+    assert_eq!(store.get_plain(LP_RESOLUTION_PARAM), Some(1.0));
+    store.set_plain(LP_RESOLUTION_PARAM, 4.0).unwrap();
+    assert_eq!(store.get_plain(LP_RESOLUTION_PARAM), Some(4.0));
+    store.set_plain(LP_RESOLUTION_PARAM, 9.0).unwrap();
+    assert_eq!(store.get_plain(LP_RESOLUTION_PARAM), Some(4.0));
+}
+
+#[test]
 fn eq_param_infos_returns_same_static_pointer() {
     let first = eq_param_infos();
     let second = eq_param_infos();

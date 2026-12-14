@@ -6,8 +6,9 @@ use o3crust::svg::raster::Color;
 
 use crate::params::{
     AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, CHARACTER_MODE_PARAM, CHARACTER_MODE_VARIANTS,
-    MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM, PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM,
-    PROCESSING_MODE_VARIANTS, band_param,
+    LINEAR_PHASE_RES_VARIANTS, LP_RESOLUTION_PARAM, MAX_ACTIVE_BANDS, MONO_PARAM,
+    OUTPUT_GAIN_PARAM, PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS,
+    band_param,
 };
 use crate::shared::CollisionSummary;
 
@@ -174,7 +175,27 @@ impl EqEditor {
         let inst_r = Self::instance_btn_rect_for(w, h);
         let mode_idx = (self.plain_param(params, PROCESSING_MODE_PARAM).round() as usize)
             .min(PROCESSING_MODE_VARIANTS.len() - 1);
-        let mode_lbl = PROCESSING_MODE_VARIANTS[mode_idx];
+        let lp_res_idx = (self.plain_param(params, LP_RESOLUTION_PARAM).round() as usize)
+            .min(LINEAR_PHASE_RES_VARIANTS.len() - 1);
+        let any_dyn_or_spectral = self.active_band_indices.iter().any(|&b| {
+            self.plain_param(params, band_param(b, BandField::Enabled)) >= 0.5
+                && self.plain_param(params, band_param(b, BandField::DynEnabled)) >= 0.5
+        });
+        let any_linear_band = mode_idx == 2
+            || self.active_band_indices.iter().any(|&b| {
+                self.plain_param(params, band_param(b, BandField::Enabled)) >= 0.5
+                    && (self.plain_param(params, band_param(b, BandField::Phase)).round() as usize == 1
+                        || (self.plain_param(params, band_param(b, BandField::DynEnabled)) >= 0.5
+                            && self.plain_param(params, band_param(b, BandField::SpectralEnabled)) >= 0.5))
+            });
+        let eff_res_idx = if any_dyn_or_spectral { lp_res_idx.min(2) } else { lp_res_idx };
+        let mode_lbl_owned;
+        let mode_lbl = if mode_idx == 2 {
+            mode_lbl_owned = format!("Linear · {}", LINEAR_PHASE_RES_VARIANTS[eff_res_idx]);
+            mode_lbl_owned.as_str()
+        } else {
+            PROCESSING_MODE_VARIANTS[mode_idx]
+        };
         let mode_r = Self::proc_mode_btn_rect_for(w, h);
         let mode_open = ui.is_popup_open("eq_proc_mode_popup");
         let (mode_clicked, _) = proq_button(
@@ -526,8 +547,10 @@ impl EqEditor {
             ui.end_popup();
         }
 
-        // Floating Processing Mode Popup
-        if let Some(pop_r) = ui.begin_popup_sized("eq_proc_mode_popup", mode_r, 124.0, 84.0) {
+        // Floating Processing Mode + Linear Phase Resolution Popup
+        let pop_w = if any_linear_band { 152.0 } else { 124.0 };
+        let pop_h = if any_linear_band { 222.0 } else { 84.0 };
+        if let Some(pop_r) = ui.begin_popup_sized("eq_proc_mode_popup", mode_r, pop_w, pop_h) {
             push_cmd(
                 ui,
                 true,
@@ -591,7 +614,88 @@ impl EqEditor {
                 );
                 if clicked {
                     self.commit_instant(params, PROCESSING_MODE_PARAM, idx as f32);
-                    ui.close_popup("eq_proc_mode_popup");
+                    if !any_linear_band && idx != 2 {
+                        ui.close_popup("eq_proc_mode_popup");
+                    }
+                }
+            }
+            if any_linear_band {
+                let div_y = pop_r.y + 82.0;
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::Line {
+                        x0: pop_r.x + 8.0,
+                        y0: div_y,
+                        x1: pop_r.right() - 8.0,
+                        y1: div_y,
+                        thickness: 1.0,
+                        color: Color::rgba(60, 59, 74, 180),
+                        clip: pop_r,
+                    },
+                );
+                draw_text(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    8.5,
+                    pop_r.x + 12.0,
+                    div_y + 5.0,
+                    "LINEAR RESOLUTION",
+                    TEXT_MUTED,
+                    pop_r,
+                );
+                for (r_idx, &r_lbl) in LINEAR_PHASE_RES_VARIANTS.iter().enumerate() {
+                    let disabled = any_dyn_or_spectral && r_idx > 2;
+                    let ir = Rect::new(
+                        pop_r.x + 4.0,
+                        div_y + 18.0 + r_idx as f32 * 23.0,
+                        pop_r.w - 8.0,
+                        21.0,
+                    );
+                    let is_cur = r_idx == eff_res_idx;
+                    let (r_clicked, _) = proq_button(
+                        ui,
+                        true,
+                        &format!("eq_lpres_{r_idx}"),
+                        ir,
+                        is_cur && !disabled,
+                        None,
+                        pop_r,
+                    );
+                    if is_cur && !disabled {
+                        push_cmd(
+                            ui,
+                            true,
+                            DrawCmd::FilledRoundedRect {
+                                rect: Rect::new(ir.x + 6.0, ir.y + 8.0, 5.0, 5.0),
+                                radius: 2.5,
+                                color: ACCENT_CYAN,
+                                clip: pop_r,
+                            },
+                        );
+                    }
+                    draw_text(
+                        ui,
+                        true,
+                        fonts.regular,
+                        10.5,
+                        ir.x + 16.0,
+                        ir.y + 3.5,
+                        r_lbl,
+                        if disabled {
+                            TEXT_DIM
+                        } else if is_cur {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_PRIMARY
+                        },
+                        pop_r,
+                    );
+                    if r_clicked && !disabled {
+                        self.commit_instant(params, LP_RESOLUTION_PARAM, r_idx as f32);
+                        ui.close_popup("eq_proc_mode_popup");
+                    }
                 }
             }
             ui.end_popup();

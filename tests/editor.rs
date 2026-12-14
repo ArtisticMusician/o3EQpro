@@ -1785,3 +1785,40 @@ fn eq_match_from_wav_and_analyzer_panel_creates_editable_bands() {
     let created = eq_ed.apply_eq_match(bridge.as_ref());
     assert!(created >= 1, "expected >=1 EQ Match band, got {created}");
 }
+
+#[test]
+fn linear_phase_resolution_popup_exports_preview() {
+    use o3eq::params::{LP_RESOLUTION_PARAM, PROCESSING_MODE_PARAM};
+
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(PROCESSING_MODE_PARAM, 2.0).unwrap();
+        p.set_plain(LP_RESOLUTION_PARAM, 2.0).unwrap();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    let mode_r = EqEditor::proc_mode_btn_rect_for(1060.0, 580.0);
+    click_at(
+        &mut engine,
+        editor.as_mut(),
+        bridge.as_ref(),
+        mode_r.x + mode_r.w * 0.5,
+        mode_r.y + mode_r.h * 0.5,
+    );
+    write_argb_png(
+        &preview_path("lp_resolution_popup.png"),
+        1060,
+        580,
+        engine.framebuffer(),
+    );
+}

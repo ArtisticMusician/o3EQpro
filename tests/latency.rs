@@ -756,3 +756,39 @@ fn spectral_dynamics_reports_2048_sample_latency_and_dirty_flag() {
     assert_eq!(adapter.plugin().latency_samples(), 0);
     assert!(adapter.plugin().latency_snapshot().take_dirty());
 }
+
+#[test]
+fn linear_phase_resolutions_report_exact_latencies_and_clamp_dynamic_above_high() {
+    use o3eq::params::{BandField, LP_RESOLUTION_PARAM, PROCESSING_MODE_PARAM, band_param};
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let zero = [0.0_f32; 512];
+    let mut out_l = [0.0_f32; 512];
+    let mut out_r = [0.0_f32; 512];
+    let transport = TransportInfo::default();
+
+    adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, 2.0).unwrap();
+    // Low=384, Med=768, High=1280, VeryHigh=2560, Max=4608
+    let expected = [384_u32, 768, 1280, 2560, 4608];
+    for (idx, &exp_lat) in expected.iter().enumerate() {
+        adapter.plugin().params().set_plain(LP_RESOLUTION_PARAM, idx as f32).unwrap();
+        adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+        assert_eq!(adapter.plugin().latency_samples(), exp_lat, "res idx={idx}");
+    }
+
+    // Enable Dynamic EQ on band 0 -> VeryHigh/Maximum clamp to High (1280 + lookahead if any)
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+    }
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(
+        adapter.plugin().dsp().effective_lp_resolution(),
+        o3dsp::synthesis::filters::LinearPhaseResolution::High
+    );
+}
