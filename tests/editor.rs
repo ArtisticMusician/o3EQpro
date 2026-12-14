@@ -205,6 +205,10 @@ impl ParamHost for RecordingHost {
         self.inner.latency_samples()
     }
 
+    fn set_latency_samples(&self, samples: u32) -> bool {
+        self.inner.set_latency_samples(samples)
+    }
+
     fn request_resize(&self, width: u32, height: u32) -> bool {
         self.inner.request_resize(width, height)
     }
@@ -631,10 +635,10 @@ fn phase5_add_and_remove_band_toggles_slots_with_fixed_param_count() {
         editor.draw_imgui(ui, bridge.as_ref())
     });
 
-    // Click "+ Add" button in sidebar top-right
-    let sidebar = EqEditor::sidebar_rect_for(900.0, 520.0);
-    let add_x = sidebar.right() - 27.0;
-    let add_y = sidebar.y + 13.0;
+    // Click "+ N/24" button in bottom bar
+    let add_r = EqEditor::add_band_rect_for(900.0, 520.0);
+    let add_x = add_r.x + add_r.w * 0.5;
+    let add_y = add_r.y + add_r.h * 0.5;
     engine.render_frame(
         InputState {
             mouse_x: add_x,
@@ -661,9 +665,10 @@ fn phase5_add_and_remove_band_toggles_slots_with_fixed_param_count() {
     );
     assert_eq!(eq_param_infos().len(), initial_param_count);
 
-    // Click "X" remove button on row 0
-    let rm_x = sidebar.right() - 15.0;
-    let rm_y = sidebar.y + 36.0;
+    // Click "X" close button on floating Band HUD
+    let rm_r = EqEditor::band_hud_close_rect_for(900.0, 520.0, false, false);
+    let rm_x = rm_r.x + rm_r.w * 0.5;
+    let rm_y = rm_r.y + rm_r.h * 0.5;
     engine.render_frame(
         InputState {
             mouse_x: rm_x,
@@ -798,23 +803,25 @@ fn phase6_editor_undo_redo_and_ab_round_trip() {
     });
     write_argb_png(&preview_path("phase6_final_empty.png"), 900, 520, engine.framebuffer());
 
-    // Add band 0 via "+ Add" button -> recorded in undo history
-    let sidebar = EqEditor::sidebar_rect_for(900.0, 520.0);
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), sidebar.right() - 27.0, sidebar.y + 13.0);
+    // Add band 0 via "+ 0/24" button -> recorded in undo history
+    let add_r = EqEditor::add_band_rect_for(900.0, 520.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), add_r.x + add_r.w * 0.5, add_r.y + add_r.h * 0.5);
     assert_eq!(
         adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
         Some(1.0)
     );
 
-    // Click Undo button (x=218..258, y=6..28) -> band 0 reverts to disabled
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 238.0, 17.0);
+    // Click Undo button -> band 0 reverts to disabled
+    let undo_r = EqEditor::undo_rect_for(900.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), undo_r.x + undo_r.w * 0.5, undo_r.y + undo_r.h * 0.5);
     assert_eq!(
         adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
         Some(0.0)
     );
 
-    // Click Redo button (x=262..302, y=6..28) -> band 0 restored to enabled
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 282.0, 17.0);
+    // Click Redo button -> band 0 restored to enabled
+    let redo_r = EqEditor::redo_rect_for(900.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), redo_r.x + redo_r.w * 0.5, redo_r.y + redo_r.h * 0.5);
     assert_eq!(
         adapter.plugin().params().get_plain(band_param(0, BandField::Enabled)),
         Some(1.0)
@@ -845,12 +852,13 @@ fn phase6_editor_undo_redo_and_ab_round_trip() {
     );
 
     // A/B toggle: set Slot A frequency = 500 Hz, toggle to B, set 4000 Hz, toggle back to A
+    let ab_r = EqEditor::ab_rect_for(900.0);
     adapter
         .plugin()
         .params()
         .set_plain(band_param(0, BandField::Frequency), 500.0)
         .unwrap();
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 327.0, 17.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), ab_r.x + ab_r.w * 0.5, ab_r.y + ab_r.h * 0.5);
     assert_eq!(
         adapter.plugin().shared_state().lock().unwrap().history().active_slot(),
         AbSlot::B
@@ -860,7 +868,7 @@ fn phase6_editor_undo_redo_and_ab_round_trip() {
         .params()
         .set_plain(band_param(0, BandField::Frequency), 4_000.0)
         .unwrap();
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 327.0, 17.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), ab_r.x + ab_r.w * 0.5, ab_r.y + ab_r.h * 0.5);
     assert_eq!(
         adapter.plugin().shared_state().lock().unwrap().history().active_slot(),
         AbSlot::A
@@ -940,10 +948,12 @@ fn phase6_editor_preset_capture_and_apply_round_trip_and_export_previews() {
     click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_000.0), xf.db_to_y(7.0));
     write_argb_png(&preview_path("phase6_final_active.png"), 900, 520, engine.framebuffer());
 
-    // Open Preset Browser (Presets button x=352..456, y=6..28)
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 400.0, 17.0);
-    // Capture preset via "Save" button in popup (x=486..540, y=64..86)
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 510.0, 75.0);
+    // Open Preset Browser
+    let p_btn = EqEditor::preset_btn_rect_for(900.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), p_btn.x + p_btn.w * 0.5, p_btn.y + p_btn.h * 0.5);
+    // Capture preset via "Save" button in popup
+    let p_save = EqEditor::preset_save_rect_for(900.0, 520.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), p_save.x + p_save.w * 0.5, p_save.y + p_save.h * 0.5);
     write_argb_png(&preview_path("phase6_final_presets.png"), 900, 520, engine.framebuffer());
 
     assert_eq!(adapter.plugin().shared_state().lock().unwrap().bank().len(), 1);
@@ -959,10 +969,218 @@ fn phase6_editor_preset_capture_and_apply_round_trip_and_export_previews() {
         Some(-12.0)
     );
 
-    // Click "Load" button in popup (x=544..592, y=64..86) to apply selected preset 0
-    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 568.0, 75.0);
+    // Click "Load" button in popup to apply selected preset 0
+    let p_load = EqEditor::preset_load_rect_for(900.0, 520.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), p_load.x + p_load.w * 0.5, p_load.y + p_load.h * 0.5);
     assert_eq!(
         adapter.plugin().params().get_plain(band_param(2, BandField::Gain)),
         Some(7.0)
     );
+}
+
+#[test]
+fn proq4_ui_all_views_and_min_size_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+    adapter.plugin_mut().set_instance_name("Vocals");
+
+    {
+        let p = adapter.plugin().params();
+        // Band 0: LowCut 35 Hz
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 3.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 35.0).unwrap();
+        p.set_plain(band_param(0, BandField::Slope), 24.0).unwrap();
+        // Band 1: Mid boost 100 Hz +4.5 dB
+        p.set_plain(band_param(1, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(1, BandField::Frequency), 100.0).unwrap();
+        p.set_plain(band_param(1, BandField::Gain), 4.5).unwrap();
+        p.set_plain(band_param(1, BandField::Placement), 3.0).unwrap();
+        // Band 2: Side cut 100 Hz -5.5 dB
+        p.set_plain(band_param(2, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(2, BandField::Frequency), 100.0).unwrap();
+        p.set_plain(band_param(2, BandField::Gain), -5.5).unwrap();
+        p.set_plain(band_param(2, BandField::Placement), 4.0).unwrap();
+        // Band 3: Crimson Bell boost 380 Hz +4.5 dB
+        p.set_plain(band_param(3, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(3, BandField::Frequency), 380.0).unwrap();
+        p.set_plain(band_param(3, BandField::Gain), 4.5).unwrap();
+        p.set_plain(band_param(3, BandField::Q), 1.3).unwrap();
+        // Band 4: Emerald Dynamic dip 1.2 kHz -1.0 dB with 12 dB dynamic range
+        p.set_plain(band_param(4, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(4, BandField::Frequency), 1_200.0).unwrap();
+        p.set_plain(band_param(4, BandField::Gain), -1.0).unwrap();
+        p.set_plain(band_param(4, BandField::Q), 2.2).unwrap();
+        p.set_plain(band_param(4, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(4, BandField::DynThresholdDb), -26.0).unwrap();
+        p.set_plain(band_param(4, BandField::DynRangeDb), 12.0).unwrap();
+        // Band 5: Royal-Violet Bell -10.0 dB @ 5.0 kHz
+        p.set_plain(band_param(5, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(5, BandField::Frequency), 5_000.0).unwrap();
+        p.set_plain(band_param(5, BandField::Gain), -10.0).unwrap();
+        p.set_plain(band_param(5, BandField::Q), 1.1).unwrap();
+        // Band 6: Sky-Blue HighCut 22 kHz
+        p.set_plain(band_param(6, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(6, BandField::Shape), 4.0).unwrap();
+        p.set_plain(band_param(6, BandField::Frequency), 22_000.0).unwrap();
+        p.set_plain(band_param(6, BandField::Slope), 12.0).unwrap();
+    }
+
+    const BLOCK: usize = 512;
+    const SR: f64 = 48_000.0;
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+    let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut b0 = 0.0_f32;
+    let mut b1 = 0.0_f32;
+    let mut b2 = 0.0_f32;
+    let mut hp_x = 0.0_f32;
+    let mut hp_y = 0.0_f32;
+    for b in 0..16 {
+        for i in 0..BLOCK {
+            rng_state = rng_state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let white = ((rng_state >> 33) as f32 / (u32::MAX as f32 * 0.5)) - 1.0;
+            b0 = 0.997 * b0 + white * 0.03;
+            b1 = 0.985 * b1 + white * 0.04;
+            b2 = 0.950 * b2 + white * 0.06;
+            let pink = (b0 + b1 + b2 + white * 0.05) * 0.34;
+            let raw = pink + white * 0.015;
+            hp_y = 0.994 * (hp_y + raw - hp_x);
+            hp_x = raw;
+            let _ = b;
+            let _ = i;
+            let s = hp_y.clamp(-0.6, 0.6);
+            in_l[i] = s;
+            in_r[i] = s * 0.88;
+        }
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    let cfg = EqEditor::plot_config();
+    let plot_rect = EqEditor::plot_rect_for(1060.0, 580.0);
+    let xf = PlotTransform {
+        inner_rect: Rect::new(
+            plot_rect.x + cfg.padding_left,
+            plot_rect.y + cfg.padding_top,
+            plot_rect.w - cfg.padding_left - cfg.padding_right,
+            plot_rect.h - cfg.padding_top - cfg.padding_bottom,
+        ),
+        min_freq: cfg.min_freq_hz,
+        max_freq: cfg.max_freq_hz,
+        min_db: cfg.min_db,
+        max_db: cfg.max_db,
+    };
+
+    // 1. Main active view (Band 3: 380 Hz +4.5 dB compact HUD)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(380.0), xf.db_to_y(4.5));
+    write_argb_png(&preview_path("proq4_01_main_active.png"), 1060, 580, engine.framebuffer());
+    let main_svg = engine.export_svg();
+    assert!(main_svg.starts_with("<svg "));
+    assert!(main_svg.ends_with("</svg>\n"));
+    assert!(main_svg.contains("<polyline "));
+    assert!(main_svg.contains("<path "));
+    assert!(main_svg.contains("<rect "));
+    assert!(main_svg.contains("<text "));
+    assert!(main_svg.contains("<symbol "));
+    std::fs::write(preview_path("proq4_01_main_active.svg"), main_svg.as_bytes()).expect("write svg");
+
+    // 2. Dynamic HUD view (Band 4: 1.2 kHz -1.0 dB)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_200.0), xf.db_to_y(-1.0));
+    write_argb_png(&preview_path("proq4_02_dynamic_hud.png"), 1060, 580, engine.framebuffer());
+    engine.write_svg(&preview_path("proq4_02_dynamic_hud.svg")).expect("write svg");
+
+    // 3. Analyzer popover (deselect Band 4 first for clean Pro-Q 4 Reference 4 view)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 100.0, 100.0);
+    let ana_r = EqEditor::analyzer_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), ana_r.x + ana_r.w * 0.5, ana_r.y + ana_r.h * 0.5);
+    write_argb_png(&preview_path("proq4_03_analyzer_popover.png"), 1060, 580, engine.framebuffer());
+    engine.write_svg(&preview_path("proq4_03_analyzer_popover.svg")).expect("write svg");
+    // Close analyzer popover before opening output popover
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 100.0, 15.0);
+
+    // 4. Output popover
+    let out_r = EqEditor::output_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), out_r.x + out_r.w * 0.5, out_r.y + out_r.h * 0.5);
+    write_argb_png(&preview_path("proq4_04_output_popover.png"), 1060, 580, engine.framebuffer());
+    engine.write_svg(&preview_path("proq4_04_output_popover.svg")).expect("write svg");
+    // Close output popover by clicking empty top bar
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 100.0, 15.0);
+
+    // 5. Piano keyboard open + hover at F4 (~349.23 Hz)
+    let kb_btn = EqEditor::keyboard_toggle_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), kb_btn.x + kb_btn.w * 0.5, kb_btn.y + kb_btn.h * 0.5);
+    let kb_r = EqEditor::keyboard_rect_for(1060.0, 580.0);
+    engine.render_frame(
+        InputState {
+            mouse_x: xf.freq_to_x(349.23),
+            mouse_y: kb_r.y + 18.0,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    write_argb_png(&preview_path("proq4_05_piano_keyboard.png"), 1060, 580, engine.framebuffer());
+    engine.write_svg(&preview_path("proq4_05_piano_keyboard.svg")).expect("write svg");
+
+    // Add 2 peer instances right before Instance List preview so proq4_01..05 are solo-instance
+    let mut peer_out_r = [0.0_f32; BLOCK];
+    let mut peer1 = PluginAdapter::<EqPlugin>::new();
+    peer1.initialize();
+    peer1.setup_processing(SR, BLOCK);
+    peer1.set_active(true);
+    peer1.plugin_mut().set_instance_name("Bass");
+    peer1.plugin().params().set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+    peer1.plugin().params().set_plain(band_param(0, BandField::Frequency), 75.0).unwrap();
+    peer1.plugin().params().set_plain(band_param(0, BandField::Gain), 4.5).unwrap();
+    peer1.plugin().params().set_plain(band_param(1, BandField::Enabled), 1.0).unwrap();
+    peer1.plugin().params().set_plain(band_param(1, BandField::Frequency), 260.0).unwrap();
+    peer1.plugin().params().set_plain(band_param(1, BandField::Gain), -4.0).unwrap();
+    peer1.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut peer_out_r[..]], BLOCK, &transport);
+
+    let mut peer2 = PluginAdapter::<EqPlugin>::new();
+    peer2.initialize();
+    peer2.setup_processing(SR, BLOCK);
+    peer2.set_active(true);
+    peer2.plugin_mut().set_instance_name("Lead Guitar");
+    peer2.plugin().params().set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+    peer2.plugin().params().set_plain(band_param(0, BandField::Frequency), 420.0).unwrap();
+    peer2.plugin().params().set_plain(band_param(0, BandField::Gain), 6.0).unwrap();
+    peer2.plugin().params().set_plain(band_param(1, BandField::Enabled), 1.0).unwrap();
+    peer2.plugin().params().set_plain(band_param(1, BandField::Frequency), 2_800.0).unwrap();
+    peer2.plugin().params().set_plain(band_param(1, BandField::Gain), -3.5).unwrap();
+    peer2.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut peer_out_r[..]], BLOCK, &transport);
+
+    // 6. Instance list window (render 1 frame after bottom-bar toggle so instance view paints)
+    let inst_r = EqEditor::instance_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), inst_r.x + inst_r.w * 0.5, inst_r.y + inst_r.h * 0.5);
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    write_argb_png(&preview_path("proq4_06_instance_list.png"), 1060, 580, engine.framebuffer());
+    engine.write_svg(&preview_path("proq4_06_instance_list.svg")).expect("write svg");
+    // Exit Instance Mode via top-right close button, then re-select Band 4 for min-size Dynamic HUD
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 1060.0 - 19.0, 17.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_200.0), xf.db_to_y(-1.0));
+
+    // 7. Minimum size 760x460 with expanded Dynamic HUD
+    engine.resize(760, 460);
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    write_argb_png(&preview_path("proq4_07_min_size.png"), 760, 460, engine.framebuffer());
+    engine.write_svg(&preview_path("proq4_07_min_size.svg")).expect("write svg");
 }

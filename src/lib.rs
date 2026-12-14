@@ -1,4 +1,5 @@
 pub mod dsp;
+#[path = "editor/mod.rs"]
 pub mod editor;
 pub mod params;
 pub mod shared;
@@ -190,7 +191,7 @@ impl Plugin for EqPlugin {
         ));
         let mut auto_gain = AutoGainStager::new(48_000.0);
         auto_gain.set_mode(GainStageMode::TargetLufs);
-        auto_gain.set_target_lufs(-14.0 - 3.0103);
+        auto_gain.set_target_lufs(-14.0);
         let params = ParamStore::new(params::eq_param_infos());
         let state = state::EqState::new(&params);
         let shared_state = Arc::new(Mutex::new(state::EqState::new(&params)));
@@ -247,7 +248,7 @@ impl Plugin for EqPlugin {
     }
 
     fn editor_size(&self) -> (u32, u32) {
-        (900, 520)
+        (1060, 580)
     }
 
     fn editor_factory(&self) -> Option<EditorFactory> {
@@ -298,7 +299,7 @@ impl Plugin for EqPlugin {
         self.analyzer_pre.set_sample_rate(sr);
         let mut ag = AutoGainStager::new(sr);
         ag.set_mode(GainStageMode::TargetLufs);
-        ag.set_target_lufs(self.last_auto_gain_target - 3.0103);
+        ag.set_target_lufs(self.last_auto_gain_target);
         self.auto_gain = ag;
         self.meter.set_sample_rate(sr);
         let scratch_len = max_block_size.max(INITIAL_SCRATCH);
@@ -370,7 +371,7 @@ impl Plugin for EqPlugin {
         self.auto_gain_was_on = auto_gain_on;
         if auto_gain_target.to_bits() != self.last_auto_gain_target.to_bits() {
             self.last_auto_gain_target = auto_gain_target;
-            self.auto_gain.set_target_lufs(auto_gain_target - 3.0103);
+            self.auto_gain.set_target_lufs(auto_gain_target);
         }
 
         let changed = self.dsp.sync(&self.params);

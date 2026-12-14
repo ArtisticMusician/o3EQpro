@@ -369,7 +369,9 @@ fn format_freq_short(hz: f32) -> String {
 impl PluginEditor for EqEditor {
     fn draw_imgui(&mut self, ui: &mut ImContext, params: &dyn ParamHost) {
         ui.theme = DARK_FLAT_THEME;
-        let _ = self.latency_snapshot.take_dirty();
+        if self.latency_snapshot.take_dirty() {
+            let _ = params.set_latency_samples(self.latency_snapshot.samples());
+        }
 
         let vp = ui.layout.current_clip();
         let w = vp.w.max(640.0);

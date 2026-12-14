@@ -824,3 +824,62 @@ fn phase4_pre_and_post_spectrum_taps_differ_on_non_flat_eq() {
     println!("PHASE4_PRE_POST max_bin_diff_db={max_diff:.2}");
     assert!(max_diff > 1.0, "expected pre and post spectrum bins to differ > 1 dB, got {max_diff}");
 }
+
+/// Configures a single linear-phase LowCut (12 dB/oct) at 1 kHz and returns the measured
+/// stopband slope in dB/octave (250 Hz vs 500 Hz), from the combined IIR + linear-phase curve.
+fn linear_cut_slope_db_per_oct(dynamic: bool) -> f64 {
+    use o3crust::params::ParamStore;
+    use o3eq::dsp::EqDsp;
+    use o3eq::params::eq_param_infos;
+
+    let store = ParamStore::new(eq_param_infos());
+    store
+        .set_plain(band_param(0, BandField::Enabled), 1.0)
+        .unwrap();
+    store
+        .set_plain(band_param(0, BandField::Shape), 3.0) // LowCut
+        .unwrap();
+    store
+        .set_plain(band_param(0, BandField::Frequency), 1_000.0)
+        .unwrap();
+    store
+        .set_plain(band_param(0, BandField::Slope), 12.0)
+        .unwrap();
+    store
+        .set_plain(band_param(0, BandField::Phase), 1.0) // Linear
+        .unwrap();
+    store
+        .set_plain(
+            band_param(0, BandField::DynEnabled),
+            if dynamic { 1.0 } else { 0.0 },
+        )
+        .unwrap();
+
+    let mut dsp = EqDsp::new(48_000.0);
+    dsp.sync(&store);
+
+    let freqs = [250.0_f64, 500.0_f64];
+    let mut db = [0.0_f64; 2];
+    dsp.evaluate_magnitude_db(&freqs, &mut db);
+    db[1] - db[0] // positive dB/octave: 500 Hz is one octave above 250 Hz
+}
+
+#[test]
+fn linear_phase_cut_band_applies_slope_once_when_not_dynamic() {
+    let slope = linear_cut_slope_db_per_oct(false);
+    println!("LINEAR_CUT_NONDYN slope_db_per_oct={slope:.3}");
+    assert!(
+        (slope - 12.0).abs() <= 3.0,
+        "non-dynamic linear cut should be ~12 dB/oct, got {slope:.3}"
+    );
+}
+
+#[test]
+fn linear_phase_dynamic_cut_band_does_not_double_apply() {
+    let slope = linear_cut_slope_db_per_oct(true);
+    println!("LINEAR_CUT_DYN slope_db_per_oct={slope:.3}");
+    assert!(
+        (slope - 12.0).abs() <= 3.0,
+        "dynamic linear cut double-applies: expected ~12 dB/oct, got {slope:.3}"
+    );
+}

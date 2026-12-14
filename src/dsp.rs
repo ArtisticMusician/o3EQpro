@@ -275,6 +275,21 @@ impl EqDsp {
                     } else {
                         gain
                     };
+                    // For a linear-phase band the linear-phase FIR carries the static
+                    // shape, and the IIR stage is re-enabled only to run the dynamics. So
+                    // the IIR stage must not also apply the static cut slope (or a
+                    // brickwall), or the slope lands in both stages and doubles. Zero it
+                    // here, mirroring the gain zeroing above.
+                    let iir_slope = if is_linear
+                        && matches!(
+                            shape,
+                            FilterShape::LowCut | FilterShape::HighCut | FilterShape::BandPass
+                        ) {
+                        0.0
+                    } else {
+                        slope
+                    };
+                    let iir_brickwall = if is_linear { false } else { brickwall };
                     if band.is_enabled() != iir_enabled {
                         band.set_enabled(iir_enabled);
                     }
@@ -291,10 +306,10 @@ impl EqDsp {
                         band.set_q(q);
                     }
                     if slope_changed || phase_changed {
-                        let _ = band.set_slope_db_per_oct(slope);
+                        let _ = band.set_slope_db_per_oct(iir_slope);
                     }
                     if brickwall_changed || phase_changed {
-                        let _ = band.set_brickwall(brickwall);
+                        let _ = band.set_brickwall(iir_brickwall);
                     }
                     if placement_changed || phase_changed {
                         band.set_placement(map_placement(placement));

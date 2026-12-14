@@ -1,0 +1,867 @@
+use o3crust::gui::ParamHost;
+use o3crust::imgui::draw_list::DrawCmd;
+use o3crust::imgui::layout::Rect;
+use o3crust::imgui::widgets::{EditorKey, ImContext, widget_id};
+use o3crust::svg::raster::Color;
+
+use crate::params::{
+    AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM,
+    PHASE_INVERT_PARAM, band_param,
+};
+use crate::shared::CollisionSummary;
+
+use super::sprites::sprites;
+use super::theme::{
+    ACCENT_CYAN, ACCENT_GOLD, ACCENT_RED, BORDER_POPUP, FontSet, SURFACE_CONTROL, SURFACE_POPUP,
+    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, draw_collision_icon, draw_freeze_icon,
+    draw_peak_grab_icon, draw_phase_invert_icon, draw_power_icon, draw_text,
+    draw_text_centered, draw_text_right, proq_button, proq_knob, push_cmd,
+};
+use super::{
+    ANALYZER_RANGE_DB, ANALYZER_SPEED_DB_S, ANALYZER_TILT_OPTS, BOTTOM_BAR_H, EqEditor,
+};
+
+impl EqEditor {
+    pub(crate) fn draw_right_meter(&self, ui: &mut ImContext, fonts: FontSet, w: f32, h: f32) {
+        let clip = ui.layout.current_clip();
+        let mr = Self::meter_rect_for(w, h);
+        push_cmd(
+            ui,
+            false,
+            DrawCmd::Line {
+                x0: mr.x - 1.0,
+                y0: super::TOP_BAR_H,
+                x1: mr.x - 1.0,
+                y1: h - 8.0,
+                thickness: 1.0,
+                color: Color::rgba(255, 255, 255, 10),
+                clip,
+            },
+        );
+
+        let l_pk = self.meter_snapshot.left_peak_db();
+        let r_pk = self.meter_snapshot.right_peak_db();
+        let l_hold = self.meter_snapshot.left_hold_db();
+        let r_hold = self.meter_snapshot.right_hold_db();
+        let max_pk = l_pk.max(r_pk);
+        let pk_lbl = if max_pk <= -90.0 || !max_pk.is_finite() {
+            "-INF".to_string()
+        } else {
+            format!("{:.0}", max_pk)
+        };
+        let pk_col = if max_pk >= -0.5 { ACCENT_RED } else { TEXT_DIM };
+        draw_text_right(
+            ui,
+            false,
+            fonts.regular,
+            7.5,
+            w - 2.0,
+            mr.y + 1.0,
+            &pk_lbl,
+            pk_col,
+            clip,
+        );
+
+        let bar_top = mr.y + 15.0;
+        let bar_h = (h - 14.0 - bar_top).max(12.0);
+        let bar_w = 2.5_f32;
+        let lx = mr.x + 1.5;
+        let rx = lx + bar_w + 1.5;
+
+        let to_frac = |db: f32| -> f32 {
+            if !db.is_finite() {
+                0.0
+            } else {
+                ((db + 60.0) / 60.0).clamp(0.0, 1.0)
+            }
+        };
+
+        for (bx, pk, hold) in [(lx, l_pk, l_hold), (rx, r_pk, r_hold)] {
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: Rect::new(bx, bar_top, bar_w, bar_h),
+                    radius: 1.0,
+                    color: Color::rgba(32, 31, 40, 255),
+                    clip,
+                },
+            );
+            let frac = to_frac(pk);
+            if frac > 0.005 {
+                let fh = bar_h * frac;
+                let fy = bar_top + bar_h - fh;
+                let col = if pk >= -0.5 {
+                    Color::rgba(176, 62, 62, 225)
+                } else if pk >= -6.0 {
+                    Color::rgba(196, 152, 54, 220)
+                } else {
+                    Color::rgba(60, 148, 92, 210)
+                };
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(bx, fy, bar_w, fh),
+                        radius: 1.0,
+                        color: col,
+                        clip,
+                    },
+                );
+            }
+            let hold_f = to_frac(hold);
+            if hold_f > 0.01 {
+                let hy = bar_top + bar_h - bar_h * hold_f;
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(bx, hy, bar_w, 1.5),
+                        radius: 0.5,
+                        color: if hold >= -0.5 { ACCENT_RED } else { TEXT_PRIMARY },
+                        clip,
+                    },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn draw_bottom_bar(
+        &mut self,
+        ui: &mut ImContext,
+        params: &dyn ParamHost,
+        fonts: FontSet,
+        w: f32,
+        h: f32,
+        summary: &CollisionSummary,
+    ) {
+        let clip = ui.layout.current_clip();
+        let bar_y = (h - BOTTOM_BAR_H).max(100.0);
+
+        let tray = Self::bottom_tray_rect_for(w, h);
+        push_cmd(
+            ui,
+            false,
+            DrawCmd::Image {
+                rect: Rect::new(tray.x, tray.y - 4.0, tray.w, tray.h + 5.0),
+                image: sprites().bottom_console.clone(),
+                clip,
+            },
+        );
+
+        // 1. Borderless Add Band / Band Count (+ N/24)
+        let add_r = Self::add_band_rect_for(w, h);
+        let (add_clicked, _) = proq_button(ui, false, "eq_add_band", add_r, false, Some(Color::rgba(0, 0, 0, 0)), clip);
+        draw_text_centered(
+            ui,
+            false,
+            fonts.semibold,
+            10.0,
+            add_r,
+            &format!("+ {}/{}", self.active_band_indices.len(), MAX_ACTIVE_BANDS),
+            TEXT_MUTED,
+            clip,
+        );
+        if add_clicked {
+            let _ = self.add_band(params);
+        }
+        if self.tooltips_enabled {
+            ui.tooltip("eq_add_tip", add_r, "Add EQ Band");
+        }
+
+        // 2. Phase / Latency mode indicator (centered in left zone) + Recessed Center Instance Label
+        let inst_r = Self::instance_btn_rect_for(w, h);
+        let lat_samples = self.latency_snapshot.samples();
+        let phase_lbl = if lat_samples > 0 {
+            format!("Linear Phase ({lat_samples} smp)")
+        } else {
+            "Zero Latency".to_string()
+        };
+        let left_zone_w = (inst_r.x - add_r.right()).max(80.0);
+        let phs_w = 110.0_f32.min(left_zone_w);
+        let phs_r = Rect::new(
+            add_r.right() + (left_zone_w - phs_w).max(4.0) * 0.5,
+            tray.y + 3.0,
+            phs_w,
+            20.0,
+        );
+        let (phs_clicked, _) = proq_button(ui, false, "eq_bar_phase", phs_r, false, Some(Color::rgba(0, 0, 0, 0)), clip);
+        draw_text_centered(
+            ui,
+            false,
+            fonts.regular,
+            10.0,
+            phs_r,
+            &phase_lbl,
+            if lat_samples > 0 { ACCENT_CYAN } else { TEXT_MUTED },
+            clip,
+        );
+        if phs_clicked {
+            if let Some(sel_b) = self
+                .active_band_indices
+                .iter()
+                .copied()
+                .find(|&b| self.selected_bands[b])
+            {
+                let cur = self.plain_param(params, band_param(sel_b, BandField::Phase)).round() as usize;
+                self.commit_instant(params, band_param(sel_b, BandField::Phase), if cur == 1 { 0.0 } else { 1.0 });
+            }
+        }
+
+        // 3. Borderless Center Instance Label inside Trapezoid Cradle
+        let (inst_clicked, _) = proq_button(
+            ui,
+            false,
+            "eq_bar_instance",
+            inst_r,
+            self.instance_view_open,
+            Some(Color::rgba(0, 0, 0, 0)),
+            clip,
+        );
+        let inst_name = self.instance_shared.name();
+        draw_text_centered(
+            ui,
+            false,
+            fonts.semibold,
+            10.0,
+            inst_r,
+            &inst_name,
+            if self.instance_view_open { ACCENT_GOLD } else { TEXT_PRIMARY },
+            clip,
+        );
+        if summary.count > 0 {
+            let (name_w, _) = ui.fonts.measure_text(&inst_name, fonts.semibold, 10.0);
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: Rect::new(
+                        inst_r.x + (inst_r.w + name_w) * 0.5 + 6.0,
+                        inst_r.y + 8.0,
+                        4.0,
+                        4.0,
+                    ),
+                    radius: 2.0,
+                    color: ACCENT_RED,
+                    clip,
+                },
+            );
+        }
+        if inst_clicked {
+            self.instance_view_open = !self.instance_view_open;
+        }
+
+        // 4. Analyzer Popover Trigger
+        let ana_r = Self::analyzer_btn_rect_for(w, h);
+        let ana_open = ui.is_popup_open("eq_analyzer_popup");
+        let (ana_clicked, _) = proq_button(
+            ui,
+            false,
+            "eq_bar_analyzer",
+            ana_r,
+            ana_open,
+            Some(Color::rgba(0, 0, 0, 0)),
+            clip,
+        );
+        let mode_str = match (self.show_pre, self.show_post, self.show_sidechain) {
+            (true, true, true) => "Pre+Post+SC",
+            (true, true, false) => "Pre+Post",
+            (true, false, _) => "Pre",
+            (false, true, _) => "Post",
+            _ => "Off",
+        };
+        let prefix = "Analyzer: ";
+        let suffix = if self.spectrum_cfg.freeze {
+            format!("{mode_str} *")
+        } else {
+            mode_str.to_string()
+        };
+        let (pw, _) = ui.fonts.measure_text(prefix, fonts.regular, 10.0);
+        let (sw, _) = ui.fonts.measure_text(&suffix, fonts.regular, 10.0);
+        let tx = ana_r.x + (ana_r.w - (pw + sw)) * 0.5;
+        let ty = ana_r.y + (ana_r.h - 12.0) * 0.5;
+        draw_text(ui, false, fonts.regular, 10.0, tx, ty, prefix, TEXT_MUTED, clip);
+        draw_text(
+            ui,
+            false,
+            fonts.regular,
+            10.0,
+            tx + pw,
+            ty,
+            &suffix,
+            if ana_open || self.spectrum_cfg.freeze { ACCENT_GOLD } else { TEXT_PRIMARY },
+            clip,
+        );
+        if ana_clicked {
+            self.output_popover_open = false;
+            if ana_open {
+                ui.close_popup("eq_analyzer_popup");
+            } else {
+                ui.open_popup("eq_analyzer_popup");
+            }
+        }
+
+        // Compact LED status icons (Bypass + warm-amber top-rim LED accent) between Analyzer & Output
+        let bypassed = self.plain_param(params, BYPASS_PARAM) >= 0.5;
+        let out_r = Self::output_btn_rect_for(w, h);
+        let led_r = Rect::new(ana_r.right() + 4.0, bar_y + 5.0, 18.0, 18.0);
+        if led_r.right() < out_r.x {
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: Rect::new(led_r.x + 2.0, tray.y + 1.5, 14.0, 2.0),
+                    radius: 1.0,
+                    color: if bypassed { ACCENT_RED } else { ACCENT_GOLD },
+                    clip,
+                },
+            );
+            let (byp_led_clicked, _) = proq_button(ui, false, "eq_bar_bypass_led", led_r, bypassed, Some(Color::rgba(0, 0, 0, 0)), clip);
+            let icon_r = Rect::new(led_r.x + 2.0, led_r.y + 2.0, 14.0, 14.0);
+            draw_power_icon(ui, false, icon_r, if bypassed { ACCENT_RED } else { TEXT_MUTED }, clip);
+            if byp_led_clicked {
+                self.commit_instant(params, BYPASS_PARAM, if bypassed { 0.0 } else { 1.0 });
+            }
+        }
+
+        // 5. Output Dome Trigger + subtle pale silver-white top-rim highlight bar
+        push_cmd(
+            ui,
+            false,
+            DrawCmd::FilledRoundedRect {
+                rect: Rect::new(out_r.x + out_r.w * 0.42, tray.y + 1.5, 22.0, 1.5),
+                radius: 0.75,
+                color: Color::rgba(180, 184, 202, 165),
+                clip,
+            },
+        );
+        let (out_clicked, _) = proq_button(
+            ui,
+            false,
+            "eq_bar_output",
+            out_r,
+            self.output_popover_open,
+            Some(Color::rgba(0, 0, 0, 0)),
+            clip,
+        );
+        let out_gain = self.plain_param(params, OUTPUT_GAIN_PARAM);
+        let out_lbl = if bypassed {
+            "Bypassed".to_string()
+        } else if out_gain.abs() < 0.05 {
+            "100%  0.0 dB".to_string()
+        } else {
+            format!("100%  {:+.1} dB", out_gain)
+        };
+        draw_text_centered(
+            ui,
+            false,
+            fonts.regular,
+            10.0,
+            out_r,
+            &out_lbl,
+            if bypassed { ACCENT_RED } else if self.output_popover_open { ACCENT_GOLD } else { TEXT_PRIMARY },
+            clip,
+        );
+        if out_clicked {
+            ui.close_popup("eq_analyzer_popup");
+            self.output_popover_open = !self.output_popover_open;
+        }
+
+        // Floating Analyzer Popover (Screenshot 4)
+        if let Some(pop_r) = ui.begin_popup_sized("eq_analyzer_popup", ana_r, 196.0, 174.0) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 7.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 7.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+
+            let seg_r = Rect::new(pop_r.x + 10.0, pop_r.y + 10.0, pop_r.w - 20.0, 22.0);
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: seg_r,
+                    radius: 4.0,
+                    color: Color::rgba(28, 27, 36, 255),
+                    clip: pop_r,
+                },
+            );
+            let tw = seg_r.w / 3.0;
+            let pre_r = Rect::new(seg_r.x, seg_r.y, tw, seg_r.h);
+            let post_r = Rect::new(pre_r.right(), seg_r.y, tw, seg_r.h);
+            let sc_r = Rect::new(post_r.right(), seg_r.y, tw, seg_r.h);
+            for (idx, (id_s, r, lbl, active, acc)) in [
+                ("eq_ana_pre", pre_r, "Pre", self.show_pre, ACCENT_GOLD),
+                ("eq_ana_post", post_r, "Post", self.show_post, ACCENT_GOLD),
+                ("eq_ana_sc", sc_r, "SC", self.show_sidechain, ACCENT_CYAN),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let (clicked, _) = proq_button(
+                    ui,
+                    true,
+                    id_s,
+                    *r,
+                    *active,
+                    Some(if *active {
+                        Color::rgba(44, 42, 54, 255)
+                    } else {
+                        Color::rgba(0, 0, 0, 0)
+                    }),
+                    pop_r,
+                );
+                if *active {
+                    push_cmd(
+                        ui,
+                        true,
+                        DrawCmd::FilledRoundedRect {
+                            rect: Rect::new(r.x + 2.0, r.y + 4.0, 2.5, r.h - 8.0),
+                            radius: 1.0,
+                            color: *acc,
+                            clip: pop_r,
+                        },
+                    );
+                }
+                if idx > 0 {
+                    push_cmd(
+                        ui,
+                        true,
+                        DrawCmd::Line {
+                            x0: r.x,
+                            y0: r.y + 2.0,
+                            x1: r.x,
+                            y1: r.bottom() - 2.0,
+                            thickness: 1.0,
+                            color: Color::rgba(56, 55, 70, 175),
+                            clip: pop_r,
+                        },
+                    );
+                }
+                draw_text_centered(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    10.5,
+                    *r,
+                    lbl,
+                    if *active { TEXT_PRIMARY } else { TEXT_MUTED },
+                    pop_r,
+                );
+                if clicked {
+                    match idx {
+                        0 => self.show_pre = !self.show_pre,
+                        1 => self.show_post = !self.show_post,
+                        _ => self.show_sidechain = !self.show_sidechain,
+                    }
+                }
+            }
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: seg_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: Color::rgba(56, 55, 70, 200),
+                    clip: pop_r,
+                },
+            );
+            // Tiny 'v' chevron on right edge of SC tab
+            let vx = seg_r.right() - 8.5;
+            let vy = seg_r.y + seg_r.h * 0.5;
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::Polyline {
+                    points: vec![(vx - 2.5, vy - 1.5), (vx, vy + 1.5), (vx + 2.5, vy - 1.5)],
+                    thickness: 1.1,
+                    color: TEXT_MUTED,
+                    clip: pop_r,
+                },
+            );
+
+            let rng_val = format!("{:.0} dB", ANALYZER_RANGE_DB[self.analyzer_range_idx]);
+            let spd_val = ["Slow", "Medium", "Fast"][self.analyzer_speed_idx];
+            let tilt_val = format!("{:.1} dB/oct", ANALYZER_TILT_OPTS[self.analyzer_tilt_idx]);
+
+            for (idx, (k, v)) in [
+                ("Range:", rng_val.as_str()),
+                ("Resolution:", "High"),
+                ("Speed:", spd_val),
+                ("Tilt:", tilt_val.as_str()),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let ry = pop_r.y + 40.0 + idx as f32 * 22.0;
+                let row_r = Rect::new(pop_r.x + 10.0, ry, pop_r.w - 20.0, 20.0);
+                let (clicked, _) = proq_button(ui, true, &format!("eq_ana_row_{idx}"), row_r, false, Some(Color::rgba(0, 0, 0, 0)), pop_r);
+                draw_text(ui, true, fonts.regular, 10.0, row_r.x + 2.0, ry + 3.0, *k, TEXT_MUTED, pop_r);
+                let (vw, _) = ui.fonts.measure_text(v, fonts.semibold, 10.0);
+                draw_text(ui, true, fonts.semibold, 10.0, pop_r.x + pop_r.w * 0.74 - vw * 0.5, ry + 3.0, *v, TEXT_PRIMARY, pop_r);
+                if clicked {
+                    match idx {
+                        0 => self.analyzer_range_idx = (self.analyzer_range_idx + 1) % ANALYZER_RANGE_DB.len(),
+                        2 => self.analyzer_speed_idx = (self.analyzer_speed_idx + 1) % ANALYZER_SPEED_DB_S.len(),
+                        3 => self.analyzer_tilt_idx = (self.analyzer_tilt_idx + 1) % ANALYZER_TILT_OPTS.len(),
+                        _ => {}
+                    }
+                }
+            }
+
+            let by = pop_r.bottom() - 32.0;
+            let coll_r = Rect::new(pop_r.x + 10.0, by, 34.0, 22.0);
+            let grab_r = Rect::new(coll_r.right() + 5.0, by, 34.0, 22.0);
+            let frz_r = Rect::new(grab_r.right() + 5.0, by, pop_r.right() - grab_r.right() - 15.0, 22.0);
+
+            let (coll_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_ana_coll",
+                coll_r,
+                self.show_collisions,
+                Some(if self.show_collisions {
+                    Color::rgba(68, 42, 84, 255)
+                } else {
+                    SURFACE_CONTROL
+                }),
+                pop_r,
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: coll_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: Color::rgba(56, 55, 70, 170),
+                    clip: pop_r,
+                },
+            );
+            draw_collision_icon(
+                ui,
+                true,
+                coll_r,
+                if self.show_collisions { ACCENT_RED } else { TEXT_MUTED },
+                pop_r,
+            );
+            if coll_clicked {
+                self.show_collisions = !self.show_collisions;
+            }
+
+            let (grab_clicked, _) = proq_button(ui, true, "eq_ana_grab", grab_r, self.peak_grab_mode, None, pop_r);
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: grab_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: Color::rgba(56, 55, 70, 170),
+                    clip: pop_r,
+                },
+            );
+            draw_peak_grab_icon(
+                ui,
+                true,
+                grab_r,
+                if self.peak_grab_mode { ACCENT_GOLD } else { TEXT_MUTED },
+                pop_r,
+            );
+            if grab_clicked {
+                self.peak_grab_mode = !self.peak_grab_mode;
+            }
+
+            let (frz_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_ana_freeze",
+                frz_r,
+                self.spectrum_cfg.freeze,
+                Some(if self.spectrum_cfg.freeze {
+                    Color::rgba(34, 52, 66, 255)
+                } else {
+                    SURFACE_CONTROL
+                }),
+                pop_r,
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: frz_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: Color::rgba(56, 55, 70, 170),
+                    clip: pop_r,
+                },
+            );
+            let (frz_tw, _) = ui.fonts.measure_text("Freeze", fonts.semibold, 10.5);
+            let frz_group_w = 18.0 + frz_tw;
+            let frz_gx = frz_r.x + (frz_r.w - frz_group_w) * 0.5;
+            draw_freeze_icon(
+                ui,
+                true,
+                Rect::new(frz_gx, frz_r.y + 3.0, 16.0, 16.0),
+                if self.spectrum_cfg.freeze { ACCENT_CYAN } else { TEXT_MUTED },
+                pop_r,
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                frz_gx + 18.0,
+                frz_r.y + 4.0,
+                "Freeze",
+                if self.spectrum_cfg.freeze { ACCENT_CYAN } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if frz_clicked {
+                self.spectrum_cfg.freeze = !self.spectrum_cfg.freeze;
+            }
+
+            ui.end_popup();
+        }
+    }
+
+    /// Sculpted teardrop Output Popover (`sprites().output_dome`, Screenshot 5)
+    pub(crate) fn draw_output_dome(
+        &mut self,
+        ui: &mut ImContext,
+        params: &dyn ParamHost,
+        fonts: FontSet,
+        w: f32,
+        h: f32,
+    ) {
+        if !self.output_popover_open {
+            return;
+        }
+        let out_r = Self::output_btn_rect_for(w, h);
+        let dome_w = 84.0_f32;
+        let dome_h = 118.0_f32;
+        let dome_x = (out_r.x + (out_r.w - dome_w) * 0.5).clamp(8.0, (w - dome_w - 8.0).max(8.0));
+        let dome_y = (h - BOTTOM_BAR_H - 116.0).max(36.0);
+        let dome_r = Rect::new(dome_x, dome_y, dome_w, dome_h);
+        let vp = Rect::new(0.0, 0.0, w, h);
+
+        // Dismiss on Escape or click outside both dome and trigger
+        if ui.input().keys_pressed.contains(&EditorKey::Escape) {
+            self.output_popover_open = false;
+            return;
+        }
+        if ui.input().mouse_just_pressed {
+            let mx = ui.input().mouse_x;
+            let my = ui.input().mouse_y;
+            if !dome_r.contains(mx, my) && !out_r.contains(mx, my) {
+                self.output_popover_open = false;
+                return;
+            }
+        }
+
+        // Draw teardrop dome sprite in overlay layer (zero rectangular corners!)
+        push_cmd(
+            ui,
+            true,
+            DrawCmd::Image {
+                rect: dome_r,
+                image: sprites().output_dome.clone(),
+                clip: vp,
+            },
+        );
+
+        // Centered 62px metallic Output Gain knob in the circular dome crest
+        let out_wid = widget_id("eq_k_out_gain");
+        let mut out_norm = params.get_normalized(OUTPUT_GAIN_PARAM);
+        let out_def = self.infos[OUTPUT_GAIN_PARAM].default_normalized();
+        let out_plain = self.plain_param(params, OUTPUT_GAIN_PARAM);
+        let knob_r = Rect::new(dome_r.x + (dome_r.w - 62.0) * 0.5, dome_r.y + 7.0, 62.0, 62.0);
+        let (changed, is_active, typed) = proq_knob(
+            ui,
+            true,
+            fonts,
+            "eq_k_out_gain",
+            "",
+            knob_r,
+            &mut out_norm,
+            out_def,
+            ACCENT_GOLD,
+            true,
+            None,
+            "",
+            &mut self.editing_knob,
+            &mut self.knob_drag_y,
+            OUTPUT_GAIN_PARAM,
+            &mut self.knob_edit_buf,
+            false,
+            out_plain as f64,
+            dome_r,
+        );
+        // Tiny warm gold 12-o'clock dot in dark collar groove + matching indicator dot on dish
+        let k_cx = knob_r.x + knob_r.w * 0.5;
+        let k_cy = knob_r.y + knob_r.h * 0.5;
+        push_cmd(
+            ui,
+            true,
+            DrawCmd::FilledRoundedRect {
+                rect: Rect::new(k_cx - 1.3, knob_r.y + 4.0, 2.6, 2.6),
+                radius: 1.3,
+                color: ACCENT_GOLD,
+                clip: dome_r,
+            },
+        );
+        let out_rad = 0.75 * std::f32::consts::PI + out_norm * 1.5 * std::f32::consts::PI;
+        let dot_r = (knob_r.w * 0.5 - 6.0) * 0.62;
+        push_cmd(
+            ui,
+            true,
+            DrawCmd::FilledRoundedRect {
+                rect: Rect::new(
+                    k_cx + out_rad.cos() * dot_r - 1.6,
+                    k_cy + out_rad.sin() * dot_r - 1.6,
+                    3.2,
+                    3.2,
+                ),
+                radius: 1.6,
+                color: ACCENT_GOLD,
+                clip: dome_r,
+            },
+        );
+        if is_active && self.active_knob != Some((OUTPUT_GAIN_PARAM, out_wid)) {
+            params.begin_edit(OUTPUT_GAIN_PARAM);
+            self.active_knob = Some((OUTPUT_GAIN_PARAM, out_wid));
+        }
+        if changed {
+            if self.active_knob == Some((OUTPUT_GAIN_PARAM, out_wid)) {
+                params.perform_edit(OUTPUT_GAIN_PARAM, out_norm);
+            } else {
+                params.begin_edit(OUTPUT_GAIN_PARAM);
+                params.perform_edit(OUTPUT_GAIN_PARAM, out_norm);
+                params.end_edit(OUTPUT_GAIN_PARAM);
+                self.record_user_snapshot();
+            }
+        }
+        if let Some((a_idx, a_wid)) = self.active_knob {
+            if a_wid == out_wid && (!is_active || ui.input().mouse_just_released) {
+                params.end_edit(a_idx);
+                self.active_knob = None;
+                self.record_user_snapshot();
+            }
+        }
+        if let Some(v) = typed {
+            self.commit_instant(params, OUTPUT_GAIN_PARAM, v as f32);
+        }
+
+        draw_text_right(
+            ui,
+            true,
+            fonts.regular,
+            8.0,
+            dome_r.right() - 10.0,
+            dome_r.y + 66.0,
+            "L/R",
+            Color::rgba(148, 152, 170, 225),
+            dome_r,
+        );
+
+        // Sleek inset bottom 3-icon bar (Ø | A | M)
+        let bar_inset = Rect::new(dome_r.x + 10.0, dome_r.bottom() - 28.0, dome_r.w - 20.0, 20.0);
+        push_cmd(
+            ui,
+            true,
+            DrawCmd::FilledRoundedRect {
+                rect: bar_inset,
+                radius: 4.0,
+                color: Color::rgba(20, 19, 26, 235),
+                clip: dome_r,
+            },
+        );
+        push_cmd(
+            ui,
+            true,
+            DrawCmd::StrokedRoundedRect {
+                rect: bar_inset,
+                radius: 4.0,
+                thickness: 1.0,
+                color: Color::rgba(56, 55, 70, 190),
+                clip: dome_r,
+            },
+        );
+        let bw = bar_inset.w / 3.0;
+        let by = bar_inset.y;
+        let inv_r = Rect::new(bar_inset.x, by, bw, bar_inset.h);
+        let ag_r = Rect::new(inv_r.right(), by, bw, bar_inset.h);
+        let mono_r = Rect::new(ag_r.right(), by, bw, bar_inset.h);
+        for div_x in [inv_r.right(), ag_r.right()] {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::Line {
+                    x0: div_x,
+                    y0: by + 3.0,
+                    x1: div_x,
+                    y1: bar_inset.bottom() - 3.0,
+                    thickness: 1.0,
+                    color: Color::rgba(56, 55, 70, 150),
+                    clip: dome_r,
+                },
+            );
+        }
+
+        let inv_on = self.plain_param(params, PHASE_INVERT_PARAM) >= 0.5;
+        let (inv_clicked, _) = proq_button(ui, true, "eq_out_invert", inv_r, inv_on, Some(Color::rgba(0, 0, 0, 0)), dome_r);
+        draw_phase_invert_icon(ui, true, inv_r, if inv_on { ACCENT_GOLD } else { TEXT_MUTED }, dome_r);
+        if inv_clicked {
+            self.commit_instant(params, PHASE_INVERT_PARAM, if inv_on { 0.0 } else { 1.0 });
+        }
+
+        let ag_on = self.plain_param(params, AUTO_GAIN_PARAM) >= 0.5;
+        let (ag_clicked, _) = proq_button(ui, true, "eq_out_autogain", ag_r, ag_on, Some(Color::rgba(0, 0, 0, 0)), dome_r);
+        draw_text_centered(
+            ui,
+            true,
+            fonts.semibold,
+            10.5,
+            ag_r,
+            "A",
+            if ag_on { ACCENT_GOLD } else { TEXT_MUTED },
+            dome_r,
+        );
+        if ag_clicked {
+            self.commit_instant(params, AUTO_GAIN_PARAM, if ag_on { 0.0 } else { 1.0 });
+        }
+
+        let mono_on = self.plain_param(params, MONO_PARAM) >= 0.5;
+        let (mono_clicked, _) = proq_button(ui, true, "eq_out_mono", mono_r, mono_on, Some(Color::rgba(0, 0, 0, 0)), dome_r);
+        draw_text_centered(
+            ui,
+            true,
+            fonts.semibold,
+            10.5,
+            mono_r,
+            "M",
+            if mono_on { ACCENT_GOLD } else { TEXT_MUTED },
+            dome_r,
+        );
+        if mono_clicked {
+            self.commit_instant(params, MONO_PARAM, if mono_on { 0.0 } else { 1.0 });
+        }
+    }
+}
