@@ -4,8 +4,9 @@ use o3crust::imgui::graph_widgets::{
     GraphHandle, PlotTransform, format_note_with_cents, midi_to_freq,
 };
 use o3crust::imgui::layout::Rect;
-use o3crust::imgui::widgets::ImContext;
+use o3crust::imgui::widgets::{EditorKey, ImContext};
 use o3crust::svg::raster::Color;
+use o3dsp::synthesis::filters::fit_eq_sketch;
 
 use crate::params::{BAND_SHAPE_VARIANTS, BandField, EQ_BANDS, band_param};
 use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary, PEER_BINS, peer_color};
@@ -620,8 +621,93 @@ impl EqEditor {
             });
         }
 
-        // Band creation
-        if self.peak_grab_mode && !pointer_blocked {
+        // Band creation & EQ Sketch
+        let can_sketch_drag = !pointer_blocked && ui.active_id.is_none() && !ui.input().ctrl_down;
+        if self.sketch_active && !self.sketch_in_instance {
+            if ui.input().keys_pressed.contains(&EditorKey::Escape)
+                || ui.input().right_mouse_just_pressed
+            {
+                self.sketch_active = false;
+                self.sketch_points.clear();
+                self.sketch_preview.clear();
+            } else if ui.input().mouse_down {
+                let f = xf.x_to_freq(mx).clamp(10.0, 30_000.0);
+                let g = xf.y_to_db(my).clamp(-30.0, 30.0);
+                // Moving leftward trims earlier drawn points so user can redraw
+                while let Some(&(last_f, _)) = self.sketch_points.last() {
+                    if f < last_f {
+                        self.sketch_points.pop();
+                    } else {
+                        break;
+                    }
+                }
+                let push_it = match self.sketch_points.last() {
+                    None => true,
+                    Some(&(lf, lg)) => (f / lf).ln().abs() > 0.015 || (g - lg).abs() > 0.35,
+                };
+                if push_it && self.sketch_points.len() < 512 {
+                    self.sketch_points.push((f, g));
+                }
+                let avail = crate::params::MAX_ACTIVE_BANDS
+                    .saturating_sub(self.band_present.iter().filter(|&&p| p).count());
+                self.sketch_preview = fit_eq_sketch(&self.sketch_points, self.ui_chain_sr, avail);
+
+                if self.sketch_points.len() >= 2 {
+                    let stroke_pts: Vec<(f32, f32)> = self
+                        .sketch_points
+                        .iter()
+                        .map(|&(pf, pg)| (xf.freq_to_x(pf), xf.db_to_y(pg)))
+                        .collect();
+                    push_cmd(
+                        ui,
+                        false,
+                        DrawCmd::Polyline {
+                            points: stroke_pts.clone(),
+                            thickness: 4.5,
+                            color: Color::rgba(245, 186, 56, 36),
+                            clip: inner_clip,
+                        },
+                    );
+                    push_cmd(
+                        ui,
+                        false,
+                        DrawCmd::Polyline {
+                            points: stroke_pts,
+                            thickness: 2.0,
+                            color: ACCENT_GOLD,
+                            clip: inner_clip,
+                        },
+                    );
+                }
+                for sb in &self.sketch_preview {
+                    let sx = xf.freq_to_x(sb.frequency_hz as f64);
+                    let sy = xf.db_to_y(sb.gain_db);
+                    push_cmd(
+                        ui,
+                        false,
+                        DrawCmd::FilledRoundedRect {
+                            rect: Rect::new(sx - 4.0, sy - 4.0, 8.0, 8.0),
+                            radius: 4.0,
+                            color: with_alpha(ACCENT_GOLD, 210),
+                            clip: inner_clip,
+                        },
+                    );
+                }
+            } else {
+                self.commit_sketch_bands(params);
+                self.sketch_active = false;
+            }
+        } else if self.eq_sketch_mode && can_sketch_drag && inner.contains(mx, my) {
+            if ui.input().mouse_just_pressed {
+                let f = xf.x_to_freq(mx).clamp(10.0, 30_000.0);
+                let g = xf.y_to_db(my).clamp(-30.0, 30.0);
+                self.sketch_active = true;
+                self.sketch_in_instance = false;
+                self.sketch_points.clear();
+                self.sketch_preview.clear();
+                self.sketch_points.push((f, g));
+            }
+        } else if self.peak_grab_mode && !pointer_blocked {
             if let Some(grab) = ui.spectrum_peak_grab(
                 "eq_peak_grab",
                 &xf,
@@ -655,10 +741,46 @@ impl EqEditor {
             });
             let alt_shift_create =
                 ui.input().alt_down && ui.input().shift_down && ui.input().mouse_just_pressed;
-            let should_create = alt_shift_create
-                || (!ui.input().shift_down
-                    && ((self.handles.is_empty() && ui.input().mouse_just_pressed)
-                        || ui.input().double_clicked));
+            if !hit_existing && !ui.input().shift_down && self.handles.is_empty() && ui.input().mouse_just_pressed {
+                self.empty_press_origin = Some((mx, my));
+            }
+            let empty_drag_sketch = if let Some((ox, oy)) = self.empty_press_origin {
+                if ui.input().mouse_down && mx - ox > 14.0 && self.handles.is_empty() {
+                    self.empty_press_origin = None;
+                    self.sketch_active = true;
+                    self.sketch_in_instance = false;
+                    self.sketch_points.clear();
+                    self.sketch_points.push((
+                        xf.x_to_freq(ox).clamp(10.0, 30_000.0),
+                        xf.y_to_db(oy).clamp(-30.0, 30.0),
+                    ));
+                    self.sketch_points.push((
+                        xf.x_to_freq(mx).clamp(10.0, 30_000.0),
+                        xf.y_to_db(my).clamp(-30.0, 30.0),
+                    ));
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let empty_click_create = if let Some((ox, oy)) = self.empty_press_origin {
+                if ui.input().mouse_just_released || !ui.input().mouse_down {
+                    self.empty_press_origin = None;
+                    let _ = (ox, oy);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            let should_create = !empty_drag_sketch
+                && (alt_shift_create
+                    || (!ui.input().shift_down && (empty_click_create || ui.input().double_clicked)));
             if !hit_existing && should_create {
                 let grab_freq = xf.x_to_freq(mx).clamp(10.0, 30_000.0) as f32;
                 let grab_gain = xf.y_to_db(my).clamp(-30.0, 30.0);
@@ -699,10 +821,12 @@ impl EqEditor {
             }
         }
 
-        // Handle interaction
+        // Handle interaction (disabled while EQ Sketch is active so no marquee box is drawn)
         let was_dragging = self.handle_state.dragging;
         let prev_drag_band = self.drag_band;
-        if !pointer_blocked || self.handle_state.dragging {
+        if (!pointer_blocked && !self.sketch_active && !self.eq_sketch_mode)
+            || self.handle_state.dragging
+        {
             let action =
                 ui.graph_handles("eq_handles", &xf, &mut self.handles, &mut self.handle_state);
 
@@ -928,13 +1052,13 @@ impl EqEditor {
         }
 
         // Borderless bottom-left EQ Sketch Pencil + Piano Toggle + Satin-Glass Piano Keyboard
-        let sketch_btn_r = Rect::new(4.0, piano_btn_r.y - 20.0, 18.0, 16.0);
+        let sketch_btn_r = Self::sketch_btn_rect_for(w, h);
         let (sketch_clicked, _) = proq_button(
             ui,
             false,
             "eq_sketch_toggle",
             sketch_btn_r,
-            self.peak_grab_mode,
+            self.eq_sketch_mode,
             Some(Color::rgba(0, 0, 0, 0)),
             clip,
         );
@@ -942,11 +1066,21 @@ impl EqEditor {
             ui,
             false,
             sketch_btn_r,
-            if self.peak_grab_mode { ACCENT_GOLD } else { TEXT_DIM },
+            if self.eq_sketch_mode { ACCENT_GOLD } else { TEXT_DIM },
             clip,
         );
         if sketch_clicked {
-            self.peak_grab_mode = !self.peak_grab_mode;
+            self.eq_sketch_mode = !self.eq_sketch_mode;
+            if self.eq_sketch_mode {
+                self.peak_grab_mode = false;
+            } else {
+                self.sketch_active = false;
+                self.sketch_points.clear();
+                self.sketch_preview.clear();
+            }
+        }
+        if self.tooltips_enabled {
+            ui.tooltip("eq_sketch_tip", sketch_btn_r, "EQ Sketch Mode");
         }
 
         let (piano_clicked, _) = proq_button(

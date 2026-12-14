@@ -817,6 +817,9 @@ impl EqEditor {
             );
             if grab_clicked {
                 self.peak_grab_mode = !self.peak_grab_mode;
+                if self.peak_grab_mode {
+                    self.eq_sketch_mode = false;
+                }
             }
 
             let (frz_clicked, _) = proq_button(

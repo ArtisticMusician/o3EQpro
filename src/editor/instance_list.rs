@@ -10,8 +10,8 @@ use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary};
 use super::sprites::sprites;
 use super::theme::{
     ACCENT_GOLD, ACCENT_RED, BAND_COLORS, BG_CANVAS, FontSet, GRID_MAJOR, GRID_MINOR, TEXT_DIM,
-    TEXT_PRIMARY, ZERO_DB_LINE, channel_color, draw_collision_icon, draw_pin_icon,
-    draw_text_centered, placement_badge, proq_button, push_cmd, with_alpha,
+    TEXT_PRIMARY, ZERO_DB_LINE, channel_color, draw_collision_icon, draw_pencil_icon,
+    draw_pin_icon, draw_text_centered, placement_badge, proq_button, push_cmd, with_alpha,
 };
 use super::{EqEditor, TOP_BAR_H};
 
@@ -495,6 +495,81 @@ impl EqEditor {
         // Glassy 3D band orbs on self card, or peak orb on peer cards
         let spr = sprites();
         if is_self {
+            // EQ Sketch inside Instance List self card at higher zoom (>= 0.65)
+            if self.instance_zoom >= 0.65 {
+                let pencil_r = Rect::new(graph_r.right() - 22.0, graph_r.y + 4.0, 16.0, 16.0);
+                draw_pencil_icon(
+                    ui,
+                    false,
+                    pencil_r,
+                    if self.sketch_active && self.sketch_in_instance {
+                        ACCENT_GOLD
+                    } else {
+                        TEXT_DIM
+                    },
+                    g_clip,
+                );
+                let mx = ui.input().mouse_x;
+                let my = ui.input().mouse_y;
+                let unmap_pt = |px: f32, py: f32| -> (f64, f32) {
+                    let tx = ((px - (graph_r.x + 8.0)) / (graph_r.w - 16.0).max(1.0)).clamp(0.0, 1.0)
+                        as f64;
+                    let f = 20.0 * (20_000.0_f64 / 20.0).powf(tx);
+                    let db = (((zero_y - py) / (graph_r.h * 0.42).max(1.0)) * 24.0).clamp(-24.0, 24.0);
+                    (f, db)
+                };
+                if !self.sketch_active && graph_r.contains(mx, my) && ui.input().mouse_just_pressed {
+                    self.sketch_active = true;
+                    self.sketch_in_instance = true;
+                    self.sketch_points.clear();
+                    self.sketch_points.push(unmap_pt(mx, my));
+                } else if self.sketch_active && self.sketch_in_instance {
+                    if ui.input().keys_pressed.contains(&EditorKey::Escape)
+                        || ui.input().right_mouse_just_pressed
+                    {
+                        self.sketch_active = false;
+                        self.sketch_in_instance = false;
+                        self.sketch_points.clear();
+                    } else if ui.input().mouse_down {
+                        let (f, g) = unmap_pt(mx, my);
+                        while let Some(&(last_f, _)) = self.sketch_points.last() {
+                            if f < last_f {
+                                self.sketch_points.pop();
+                            } else {
+                                break;
+                            }
+                        }
+                        let push_it = match self.sketch_points.last() {
+                            None => true,
+                            Some(&(lf, lg)) => (f / lf).ln().abs() > 0.015 || (g - lg).abs() > 0.35,
+                        };
+                        if push_it && self.sketch_points.len() < 512 {
+                            self.sketch_points.push((f, g));
+                        }
+                        if self.sketch_points.len() >= 2 {
+                            let stroke_pts: Vec<(f32, f32)> = self
+                                .sketch_points
+                                .iter()
+                                .map(|&(pf, pg)| map_pt(pf, pg))
+                                .collect();
+                            push_cmd(
+                                ui,
+                                false,
+                                DrawCmd::Polyline {
+                                    points: stroke_pts,
+                                    thickness: 1.8,
+                                    color: ACCENT_GOLD,
+                                    clip: g_clip,
+                                },
+                            );
+                        }
+                    } else {
+                        self.commit_sketch_bands(params);
+                        self.sketch_active = false;
+                        self.sketch_in_instance = false;
+                    }
+                }
+            }
             for &b in &self.active_band_indices {
                 let freq = self.plain_param(params, band_param(b, BandField::Frequency)) as f64;
                 let gain = self.plain_param(params, band_param(b, BandField::Gain));

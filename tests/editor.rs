@@ -1353,3 +1353,259 @@ fn character_mode_popup_switches_to_warm_and_exports_previews() {
         engine.framebuffer(),
     );
 }
+
+#[test]
+fn eq_sketch_draws_multiple_shapes_and_undoes_in_one_step() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    // 1. Toggle EQ Sketch pencil button
+    let sk_r = EqEditor::sketch_btn_rect_for(1060.0, 580.0);
+    click_at(
+        &mut engine,
+        editor.as_mut(),
+        bridge.as_ref(),
+        sk_r.x + sk_r.w * 0.5,
+        sk_r.y + sk_r.h * 0.5,
+    );
+
+    let cfg = EqEditor::plot_config();
+    let plot_rect = EqEditor::plot_rect_for(1060.0, 580.0);
+    let inner_rect = Rect::new(
+        plot_rect.x + cfg.padding_left,
+        plot_rect.y + cfg.padding_top,
+        plot_rect.w - cfg.padding_left - cfg.padding_right,
+        plot_rect.h - cfg.padding_top - cfg.padding_bottom,
+    );
+    let xf = PlotTransform {
+        inner_rect,
+        min_freq: cfg.min_freq_hz,
+        max_freq: cfg.max_freq_hz,
+        min_db: -30.0,
+        max_db: 30.0,
+    };
+
+    // 2. Drag left-to-right: LowCut rolloff (<100 Hz) + Bell dip (1 kHz -6 dB) + HighShelf (+5 dB >5 kHz)
+    let mut stroke = Vec::new();
+    for i in 0..40 {
+        let t = i as f64 / 39.0;
+        let f = 25.0 * (16_000.0_f64 / 25.0).powf(t);
+        let mut db = 0.0_f32;
+        if f < 90.0 {
+            db -= 24.0 * (90.0 / f).log2() as f32;
+        }
+        db += (-6.0 * (-0.5 * ((f / 1_000.0).log2() / 0.35).powi(2)).exp()) as f32;
+        if f > 5_000.0 {
+            db += 5.0;
+        }
+        stroke.push((xf.freq_to_x(f), xf.db_to_y(db.clamp(-28.0, 28.0))));
+    }
+
+    engine.render_frame(
+        InputState {
+            mouse_x: stroke[0].0,
+            mouse_y: stroke[0].1,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    for &(sx, sy) in &stroke[1..] {
+        engine.render_frame(
+            InputState {
+                mouse_x: sx,
+                mouse_y: sy,
+                mouse_down: true,
+                ..Default::default()
+            },
+            |ui| editor.draw_imgui(ui, bridge.as_ref()),
+        );
+    }
+    write_argb_png(&preview_path("eq_sketch_live.png"), 1060, 580, engine.framebuffer());
+
+    // 3. Release to commit all bands in one undo step
+    let last = *stroke.last().unwrap();
+    engine.render_frame(
+        InputState {
+            mouse_x: last.0,
+            mouse_y: last.1,
+            mouse_down: false,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+    write_argb_png(&preview_path("eq_sketch_committed.png"), 1060, 580, engine.framebuffer());
+
+    let enabled_count = (0..32)
+        .filter(|&b| {
+            adapter
+                .plugin()
+                .params()
+                .get_plain(band_param(b, BandField::Enabled))
+                .unwrap_or(0.0)
+                >= 0.5
+        })
+        .count();
+    assert!(enabled_count >= 2, "expected >=2 sketched bands, got {enabled_count}");
+
+    // 4. Undo once -> reverts the entire sketch in one step
+    let undo_r = EqEditor::undo_rect_for(1060.0);
+    click_at(
+        &mut engine,
+        editor.as_mut(),
+        bridge.as_ref(),
+        undo_r.x + undo_r.w * 0.5,
+        undo_r.y + undo_r.h * 0.5,
+    );
+    let enabled_after_undo = (0..32)
+        .filter(|&b| {
+            adapter
+                .plugin()
+                .params()
+                .get_plain(band_param(b, BandField::Enabled))
+                .unwrap_or(0.0)
+                >= 0.5
+        })
+        .count();
+    assert_eq!(enabled_after_undo, 0, "single Undo must revert entire EQ Sketch");
+}
+
+#[test]
+fn eq_sketch_backtrack_and_escape_cancel() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    let sk_r = EqEditor::sketch_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), sk_r.x + sk_r.w * 0.5, sk_r.y + sk_r.h * 0.5);
+
+    // Drag right then backtrack left, then press Escape
+    engine.render_frame(
+        InputState {
+            mouse_x: 300.0,
+            mouse_y: 260.0,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: 520.0,
+            mouse_y: 210.0,
+            mouse_down: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(
+        InputState {
+            mouse_x: 360.0,
+            mouse_y: 250.0,
+            mouse_down: true,
+            keys_pressed: vec![EditorKey::Escape],
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+
+    let enabled_count = (0..32)
+        .filter(|&b| {
+            adapter
+                .plugin()
+                .params()
+                .get_plain(band_param(b, BandField::Enabled))
+                .unwrap_or(0.0)
+                >= 0.5
+        })
+        .count();
+    assert_eq!(enabled_count, 0, "Escape must cancel EQ Sketch without creating bands");
+}
+
+#[test]
+fn eq_sketch_works_in_instance_list_self_card() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    // Open Instance List (default instance_zoom = 0.65)
+    let inst_r = EqEditor::instance_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), inst_r.x + inst_r.w * 0.5, inst_r.y + inst_r.h * 0.5);
+
+    // Self card graph_r starts around x = 20 + 112 + 16 + 0.35*(1020-734) ~= 248, y = 52..194
+    let start_x = 320.0;
+    let end_x = 760.0;
+    let base_y = 123.0;
+    engine.render_frame(
+        InputState {
+            mouse_x: start_x,
+            mouse_y: base_y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    for step in 1..=20 {
+        let t = step as f32 / 20.0;
+        let sx = start_x + t * (end_x - start_x);
+        let sy = base_y - (t * std::f32::consts::PI).sin() * 28.0;
+        engine.render_frame(
+            InputState {
+                mouse_x: sx,
+                mouse_y: sy,
+                mouse_down: true,
+                ..Default::default()
+            },
+            |ui| editor.draw_imgui(ui, bridge.as_ref()),
+        );
+    }
+    engine.render_frame(
+        InputState {
+            mouse_x: end_x,
+            mouse_y: base_y,
+            mouse_down: false,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+    write_argb_png(&preview_path("eq_sketch_instance.png"), 1060, 580, engine.framebuffer());
+
+    let enabled_count = (0..32)
+        .filter(|&b| {
+            adapter
+                .plugin()
+                .params()
+                .get_plain(band_param(b, BandField::Enabled))
+                .unwrap_or(0.0)
+                >= 0.5
+        })
+        .count();
+    assert!(enabled_count >= 1, "expected Instance List EQ Sketch to create >=1 band");
+}

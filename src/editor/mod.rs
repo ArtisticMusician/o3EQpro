@@ -18,7 +18,9 @@ use o3crust::imgui::text_edit::TextEdit;
 use o3crust::imgui::widgets::{ImContext, WidgetId};
 use o3crust::instance_registry::InstanceRegistry;
 use o3crust::params::{LimitsInfo, ParamStore};
-use o3dsp::synthesis::filters::{ChannelPlacement, FilterChain, FilterShape};
+use o3dsp::synthesis::filters::{
+    ChannelPlacement, FilterChain, FilterShape, SketchBand, fit_eq_sketch,
+};
 use o3dsp::synthesis::spectral::log_spectrum::SpectrumFeed;
 
 use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM, band_param};
@@ -81,6 +83,12 @@ pub struct EqEditor {
     show_sidechain: bool,
     show_collisions: bool,
     peak_grab_mode: bool,
+    eq_sketch_mode: bool,
+    sketch_active: bool,
+    sketch_in_instance: bool,
+    sketch_points: Vec<(f64, f32)>,
+    sketch_preview: Vec<SketchBand>,
+    empty_press_origin: Option<(f32, f32)>,
     eq_range_idx: usize,
     analyzer_range_idx: usize,
     analyzer_speed_idx: usize,
@@ -275,6 +283,11 @@ impl EqEditor {
         Rect::new(6.0, (h - 22.0).max(TOP_BAR_H + 20.0), 20.0, 16.0)
     }
 
+    pub fn sketch_btn_rect_for(_w: f32, h: f32) -> Rect {
+        let piano_btn_r = Self::keyboard_toggle_rect_for(_w, h);
+        Rect::new(4.0, piano_btn_r.y - 20.0, 18.0, 16.0)
+    }
+
     pub fn keyboard_rect_for(w: f32, h: f32) -> Rect {
         Rect::new(
             0.0,
@@ -410,6 +423,12 @@ impl EqEditor {
             show_sidechain: false,
             show_collisions: true,
             peak_grab_mode: false,
+            eq_sketch_mode: false,
+            sketch_active: false,
+            sketch_in_instance: false,
+            sketch_points: Vec::with_capacity(512),
+            sketch_preview: Vec::with_capacity(MAX_ACTIVE_BANDS),
+            empty_press_origin: None,
             eq_range_idx: 0,
             analyzer_range_idx: 1,
             analyzer_speed_idx: 1,
@@ -560,6 +579,49 @@ impl EqEditor {
                 self.selected_bands[next] = true;
             }
         }
+    }
+
+    pub(crate) fn commit_sketch_bands(&mut self, params: &dyn ParamHost) {
+        let active_count = self.band_present.iter().filter(|&&p| p).count();
+        let avail = MAX_ACTIVE_BANDS.saturating_sub(active_count);
+        if avail == 0 || self.sketch_points.len() < 2 {
+            self.sketch_points.clear();
+            self.sketch_preview.clear();
+            return;
+        }
+        let fitted = fit_eq_sketch(&self.sketch_points, self.ui_chain_sr, avail);
+        let mut last_created: Option<usize> = None;
+        for sb in fitted {
+            let Some(slot) = (0..EQ_BANDS).find(|&b| !self.band_present[b]) else {
+                break;
+            };
+            self.band_present[slot] = true;
+            let shape_idx = FilterShape::ALL
+                .iter()
+                .position(|&s| s == sb.shape)
+                .unwrap_or(0) as f32;
+            self.commit_instant_raw(params, band_param(slot, BandField::Enabled), 1.0);
+            self.commit_instant_raw(params, band_param(slot, BandField::Shape), shape_idx);
+            self.commit_instant_raw(
+                params,
+                band_param(slot, BandField::Frequency),
+                sb.frequency_hz,
+            );
+            self.commit_instant_raw(params, band_param(slot, BandField::Gain), sb.gain_db);
+            self.commit_instant_raw(params, band_param(slot, BandField::Q), sb.q);
+            self.commit_instant_raw(
+                params,
+                band_param(slot, BandField::Slope),
+                sb.slope_db_per_oct,
+            );
+            last_created = Some(slot);
+        }
+        if let Some(slot) = last_created {
+            self.select_only_band(slot);
+            self.record_user_snapshot();
+        }
+        self.sketch_points.clear();
+        self.sketch_preview.clear();
     }
 
     #[inline]
