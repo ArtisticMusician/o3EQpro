@@ -1364,7 +1364,7 @@ impl EqEditor {
             ui.end_popup();
         }
 
-        if let Some(pop_r) = ui.begin_popup_sized("eq_placement_popup", plc_r, 122.0, 156.0) {
+        if let Some(pop_r) = ui.begin_popup_sized("eq_placement_popup", plc_r, 156.0, 220.0) {
             push_cmd(
                 ui,
                 true,
@@ -1414,6 +1414,64 @@ impl EqEditor {
                 if clicked {
                     self.commit_instant(params, band_param(b, BandField::Placement), idx as f32);
                     ui.close_popup("eq_placement_popup");
+                }
+            }
+            // Surround / Immersive Speaker Selection Matrix
+            let spk_y = pop_r.y + 154.0;
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                8.0,
+                pop_r.x + 8.0,
+                spk_y,
+                "SPEAKERS",
+                TEXT_MUTED,
+                pop_r,
+            );
+            let mut mask = self
+                .plain_param(params, band_param(b, BandField::SpeakerMask))
+                .round()
+                .clamp(0.0, 65535.0) as u16;
+            const SPK_LABELS: [&str; 8] = ["L", "R", "C", "LFE", "Ls", "Rs", "Lrs", "Rrs"];
+            let cell_w = 34.0_f32;
+            let cell_h = 18.0_f32;
+            for (ch, &lbl) in SPK_LABELS.iter().enumerate() {
+                let row = ch / 4;
+                let col_i = ch % 4;
+                let cr = Rect::new(
+                    pop_r.x + 6.0 + col_i as f32 * (cell_w + 3.0),
+                    spk_y + 13.0 + row as f32 * (cell_h + 4.0),
+                    cell_w,
+                    cell_h,
+                );
+                let active = ((mask >> ch) & 1) != 0;
+                let (c_clk, _) = proq_button(
+                    ui,
+                    true,
+                    &format!("eq_spk_{ch}"),
+                    cr,
+                    active,
+                    Some(if active {
+                        Color::rgba(46, 52, 68, 230)
+                    } else {
+                        Color::rgba(24, 23, 31, 220)
+                    }),
+                    pop_r,
+                );
+                draw_text_centered(
+                    ui,
+                    true,
+                    fonts.semibold,
+                    8.5,
+                    cr,
+                    lbl,
+                    if active { ACCENT_CYAN } else { TEXT_DIM },
+                    pop_r,
+                );
+                if c_clk {
+                    mask ^= 1 << ch;
+                    self.commit_instant(params, band_param(b, BandField::SpeakerMask), mask as f32);
                 }
             }
             ui.end_popup();

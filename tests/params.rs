@@ -34,7 +34,7 @@ fn band_param_layout_and_ids_match_specification() {
     let infos = eq_param_infos();
 
     assert_eq!(band_param(0, BandField::Enabled), 0);
-    assert_eq!(band_param(31, BandField::DynAutoThreshold), 32 * PARAMS_PER_BAND - 1);
+    assert_eq!(band_param(31, BandField::SpeakerMask), 32 * PARAMS_PER_BAND - 1);
     assert_eq!(band_param(3, BandField::Frequency), 3 * PARAMS_PER_BAND + 2);
     assert_eq!(BYPASS_PARAM, 32 * PARAMS_PER_BAND);
     assert_eq!(OUTPUT_GAIN_PARAM, BYPASS_PARAM + 1);
@@ -72,6 +72,7 @@ fn band_param_layout_and_ids_match_specification() {
         (BandField::TriggerLowHz, "trigger_low_hz"),
         (BandField::TriggerHighHz, "trigger_high_hz"),
         (BandField::DynAutoThreshold, "dyn_auto_threshold"),
+        (BandField::SpeakerMask, "speaker_mask"),
     ];
     for band in 0..EQ_BANDS {
         for (field, suffix) in fields {
@@ -113,6 +114,7 @@ fn phase1_store_length_and_new_band_fields() {
         (BandField::TriggerLowHz, "trigger_low_hz"),
         (BandField::TriggerHighHz, "trigger_high_hz"),
         (BandField::DynAutoThreshold, "dyn_auto_threshold"),
+        (BandField::SpeakerMask, "speaker_mask"),
     ];
     let infos = eq_param_infos();
     let thr_idx = band_param(3, BandField::DynThresholdDb);

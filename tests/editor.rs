@@ -1956,3 +1956,45 @@ fn spectrum_grab_highlights_peaks_and_exports_preview() {
     engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
     write_argb_png(&preview_path("spectrum_grab_active.png"), 1060, 580, engine.framebuffer());
 }
+
+#[test]
+fn speaker_matrix_popup_exports_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 1_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 4.0).unwrap();
+        p.set_plain(band_param(0, BandField::SpeakerMask), 0b0000_0111 as f32).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+
+    let cfg = EqEditor::plot_config();
+    let plot_rect = EqEditor::plot_rect_for(1060.0, 580.0);
+    let xf = PlotTransform {
+        inner_rect: Rect::new(
+            plot_rect.x + cfg.padding_left,
+            plot_rect.y + cfg.padding_top,
+            plot_rect.w - cfg.padding_left - cfg.padding_right,
+            plot_rect.h - cfg.padding_top - cfg.padding_bottom,
+        ),
+        min_freq: cfg.min_freq_hz,
+        max_freq: cfg.max_freq_hz,
+        min_db: -30.0,
+        max_db: 30.0,
+    };
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_000.0), xf.db_to_y(4.0));
+
+    let hud = EqEditor::band_hud_rect_for_freq(1060.0, 580.0, false, false, Some(1_000.0));
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), hud.right() - 48.0, hud.y + 48.0);
+    write_argb_png(&preview_path("speaker_matrix_popup.png"), 1060, 580, engine.framebuffer());
+}

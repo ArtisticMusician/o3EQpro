@@ -6,7 +6,7 @@ use o3crust::params::{
 
 pub const EQ_BANDS: usize = 32;
 pub const MAX_ACTIVE_BANDS: usize = 24;
-pub const PARAMS_PER_BAND: usize = 26;
+pub const PARAMS_PER_BAND: usize = 27;
 pub const GLOBAL_PARAM_COUNT: usize = 10;
 
 pub const BAND_SHAPE_VARIANTS: &[&str] = &[
@@ -347,6 +347,19 @@ const BAND_TEMPLATE: &[ParamTemplate] = &[
         SmoothingStyle::None,
         LimitsFlags::AUTOMATABLE,
     ),
+    ParamTemplate::new(
+        "speaker_mask",
+        "Speaker Mask",
+        "Spk",
+        "",
+        ParamRange::Linear {
+            min: 0.0,
+            max: 65535.0,
+        },
+        65535.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -378,6 +391,7 @@ pub enum BandField {
     TriggerLowHz = 23,
     TriggerHighHz = 24,
     DynAutoThreshold = 25,
+    SpeakerMask = 26,
 }
 
 #[inline]

@@ -3,7 +3,8 @@ use o3dsp::synthesis::filters::dynamic_eq::DynamicEqMode;
 use o3dsp::synthesis::filters::{
     BandDynamics, ChannelPlacement, CharacterMode, CharacterProcessor, FilterBand, FilterChain,
     FilterShape, LinearPhaseFilterChain, LinearPhaseResolution, NaturalPhaseFilterChain,
-    ProcessingMode, SpectralBandConfig, SpectralDynamicsBank, TriggerRange, TriggerSource,
+    ProcessingMode, SpeakerMask, SpectralBandConfig, SpectralDynamicsBank, SurroundFilterProcessor,
+    TriggerRange, TriggerSource,
 };
 
 use crate::params::{
@@ -40,6 +41,7 @@ struct BandApplied {
     trigger_low_hz: f32,
     trigger_high_hz: f32,
     dyn_auto_threshold: bool,
+    speaker_mask: u16,
 }
 
 impl BandApplied {
@@ -71,6 +73,7 @@ impl BandApplied {
         trigger_low_hz: 20.0,
         trigger_high_hz: 20_000.0,
         dyn_auto_threshold: false,
+        speaker_mask: u16::MAX,
     };
 }
 
@@ -147,6 +150,7 @@ pub struct EqDsp {
     lp_resolution_idx: usize,
     effective_lp_resolution_idx: usize,
     spectral_bank: SpectralDynamicsBank,
+    surround: SurroundFilterProcessor,
     character: CharacterProcessor,
     processing_mode: ProcessingMode,
     character_mode: CharacterMode,
@@ -180,6 +184,7 @@ impl EqDsp {
             LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Maximum),
         ];
         let spectral_bank = SpectralDynamicsBank::new(sample_rate, EQ_BANDS);
+        let surround = SurroundFilterProcessor::new(sample_rate, EQ_BANDS);
         let character = CharacterProcessor::new(sample_rate);
         let initial_lat = chain.latency_samples();
         Self {
@@ -190,6 +195,7 @@ impl EqDsp {
             lp_resolution_idx: 1,
             effective_lp_resolution_idx: 1,
             spectral_bank,
+            surround,
             character,
             processing_mode: ProcessingMode::ZeroLatency,
             character_mode: CharacterMode::Clean,
@@ -363,6 +369,11 @@ impl EqDsp {
                 .get_plain(band_param(i, BandField::DynAutoThreshold))
                 .unwrap_or(0.0)
                 >= 0.5;
+            let speaker_mask = params
+                .get_plain(band_param(i, BandField::SpeakerMask))
+                .unwrap_or(65535.0)
+                .round()
+                .clamp(0.0, 65535.0) as u16;
 
             let is_aud = self.audition_band == Some(i) && enabled && dyn_enabled;
             let was_aud = self.last_audition_band == Some(i);
@@ -419,6 +430,7 @@ impl EqDsp {
                 || trigger_source_changed
                 || trigger_range_changed;
 
+            let speaker_changed = first || speaker_mask != applied.speaker_mask;
             let static_changed = enabled_changed
                 || shape_changed
                 || freq_changed
@@ -434,6 +446,7 @@ impl EqDsp {
                 || phase_changed
                 || mode_changed
                 || spectral_changed
+                || speaker_changed
                 || (is_aud != was_aud)
             {
                 any_changed = true;
@@ -602,6 +615,19 @@ impl EqDsp {
                     },
                 );
 
+                // 5. Update SurroundFilterProcessor band
+                self.surround.set_band(
+                    i,
+                    enabled,
+                    shape,
+                    frequency,
+                    gain,
+                    q,
+                    slope,
+                    brickwall,
+                    SpeakerMask(speaker_mask),
+                );
+
                 if (is_linear && (enabled || enabled_changed || mode_changed || spectral_changed))
                     || ((phase_changed || mode_changed || spectral_changed) && !is_linear)
                 {
@@ -637,6 +663,7 @@ impl EqDsp {
                 trigger_low_hz,
                 trigger_high_hz,
                 dyn_auto_threshold,
+                speaker_mask,
             };
         }
 
@@ -717,6 +744,7 @@ impl EqDsp {
             let _ = lc.set_sample_rate(sample_rate);
         }
         self.spectral_bank.set_sample_rate(sample_rate);
+        self.surround.set_sample_rate(sample_rate);
         self.character.set_sample_rate(sample_rate);
         if self.has_linear_bands {
             self.linear_dirty = true;
@@ -740,6 +768,7 @@ impl EqDsp {
             lc.reset();
         }
         self.spectral_bank.reset();
+        self.surround.reset();
         self.character.reset();
     }
 
@@ -871,6 +900,11 @@ impl EqDsp {
             (l, r)
         };
         self.character.process_stereo(l, r)
+    }
+
+    /// Processes an arbitrary multichannel surround/immersive buffer slice (up to 16 channels, zero-alloc).
+    pub fn process_multichannel(&mut self, channels: &mut [&mut [f32]]) {
+        self.surround.process_multichannel(channels);
     }
 
     #[inline]
