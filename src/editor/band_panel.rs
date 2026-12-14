@@ -121,6 +121,7 @@ impl EqEditor {
             .copied()
             .find(|&b| self.selected_bands[b])
         else {
+            self.audition.set_band(None);
             return;
         };
 
@@ -132,7 +133,12 @@ impl EqEditor {
         let spectral_on = spectral_shape_ok
             && dyn_on
             && self.plain_param(params, band_param(b, BandField::SpectralEnabled)) >= 0.5;
-        let extra_rows = usize::from(spectral_on);
+        let trig_free =
+            dyn_on && self.plain_param(params, band_param(b, BandField::TriggerFree)) >= 0.5;
+        if !trig_free {
+            self.audition.set_band(None);
+        }
+        let extra_rows = usize::from(spectral_on) + usize::from(trig_free);
         let sel_freq = self.plain_param(params, band_param(b, BandField::Frequency)) as f64;
         let hud = Self::band_hud_rect_for_freq_rows(
             w,
@@ -148,9 +154,66 @@ impl EqEditor {
         // Floating cyan sidechain/dynamic range bar + tall luminous curtain + faint horizontal guide hairline
         if dyn_on {
             let plot_r = Self::plot_rect_for(w, h);
-            let bar_w = 420.0_f32.min(plot_r.w - 80.0);
-            let bar_x = (hud.x + (hud.w - bar_w) * 0.5).clamp(plot_r.x + 28.0, plot_r.right() - bar_w - 28.0);
+            let cfg = Self::plot_config();
+            let inner_x = plot_r.x + cfg.padding_left;
+            let inner_w = (plot_r.w - cfg.padding_left - cfg.padding_right).max(16.0);
+            let freq_to_px = |f_hz: f32| -> f32 {
+                let t = (((f_hz as f64).clamp(cfg.min_freq_hz, cfg.max_freq_hz) / cfg.min_freq_hz)
+                    .ln()
+                    / (cfg.max_freq_hz / cfg.min_freq_hz).ln())
+                .clamp(0.0, 1.0) as f32;
+                inner_x + t * inner_w
+            };
+            let px_to_freq = |px: f32| -> f32 {
+                let t = ((px - inner_x) / inner_w.max(1.0)).clamp(0.0, 1.0) as f64;
+                (cfg.min_freq_hz * (cfg.max_freq_hz / cfg.min_freq_hz).powf(t)) as f32
+            };
+
+            let (bar_x, bar_w) = if trig_free {
+                let lo_hz = self.plain_param(params, band_param(b, BandField::TriggerLowHz));
+                let hi_hz = self.plain_param(params, band_param(b, BandField::TriggerHighHz));
+                let x0 = freq_to_px(lo_hz.min(hi_hz));
+                let x1 = freq_to_px(lo_hz.max(hi_hz)).max(x0 + 18.0);
+                (x0, (x1 - x0).max(18.0))
+            } else {
+                let bw = 420.0_f32.min(plot_r.w - 80.0);
+                let bx = (hud.x + (hud.w - bw) * 0.5).clamp(plot_r.x + 28.0, plot_r.right() - bw - 28.0);
+                (bx, bw)
+            };
             let bar_y = hud.y - 10.0;
+
+            if trig_free {
+                let lo_idx = band_param(b, BandField::TriggerLowHz);
+                let hi_idx = band_param(b, BandField::TriggerHighHz);
+                let lo_cap = Rect::new(bar_x - 8.0, bar_y - 7.0, 16.0, 16.0);
+                let hi_cap = Rect::new(bar_x + bar_w - 8.0, bar_y - 7.0, 16.0, 16.0);
+                let lo_wid = widget_id("eq_sc_bar_lo");
+                let hi_wid = widget_id("eq_sc_bar_hi");
+                if pointer_in(ui, lo_cap, false, clip) && ui.input().mouse_just_pressed && ui.active_id.is_none() {
+                    ui.active_id = Some(lo_wid);
+                    params.begin_edit(lo_idx);
+                }
+                if ui.active_id == Some(lo_wid) && ui.input().mouse_down {
+                    let f = px_to_freq(ui.input().mouse_x).clamp(10.0, 29_000.0);
+                    params.perform_edit(lo_idx, self.norm_param(lo_idx, f));
+                    if ui.input().mouse_just_released {
+                        params.end_edit(lo_idx);
+                        self.record_user_snapshot();
+                    }
+                }
+                if pointer_in(ui, hi_cap, false, clip) && ui.input().mouse_just_pressed && ui.active_id.is_none() {
+                    ui.active_id = Some(hi_wid);
+                    params.begin_edit(hi_idx);
+                }
+                if ui.active_id == Some(hi_wid) && ui.input().mouse_down {
+                    let f = px_to_freq(ui.input().mouse_x).clamp(12.0, 30_000.0);
+                    params.perform_edit(hi_idx, self.norm_param(hi_idx, f));
+                    if ui.input().mouse_just_released {
+                        params.end_edit(hi_idx);
+                        self.record_user_snapshot();
+                    }
+                }
+            }
             push_cmd(
                 ui,
                 false,
@@ -660,7 +723,46 @@ impl EqEditor {
             }
 
             let trig = self.plain_param(params, band_param(b, BandField::TriggerSource)).round() as usize;
-            let trig_r = Rect::new(det_r.right() + 10.0, row_y + 6.0, 58.0, 18.0);
+            let free_r = Rect::new(det_r.right() + 8.0, row_y + 6.0, 44.0, 18.0);
+            let (free_clicked, _) = proq_button(
+                ui,
+                false,
+                "eq_hud_trig_free",
+                free_r,
+                trig_free,
+                Some(Color::rgba(31, 31, 41, 210)),
+                hud,
+            );
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::StrokedRoundedRect {
+                    rect: free_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: if trig_free { with_alpha(ACCENT_CYAN, 115) } else { Color::rgba(255, 255, 255, 16) },
+                    clip: hud,
+                },
+            );
+            draw_text_centered(
+                ui,
+                false,
+                fonts.semibold,
+                8.5,
+                free_r,
+                if trig_free { "↔ Free" } else { "Band" },
+                if trig_free { ACCENT_CYAN } else { TEXT_PRIMARY },
+                hud,
+            );
+            if free_clicked {
+                self.commit_instant(
+                    params,
+                    band_param(b, BandField::TriggerFree),
+                    if trig_free { 0.0 } else { 1.0 },
+                );
+            }
+
+            let trig_r = Rect::new(free_r.right() + 2.0, row_y + 6.0, 22.0, 18.0);
             let (trig_clicked, _) = proq_button(
                 ui,
                 false,
@@ -685,10 +787,10 @@ impl EqEditor {
                 ui,
                 false,
                 fonts.semibold,
-                9.0,
+                8.0,
                 trig_r,
-                if trig == 1 { "SC" } else { "↔ Free" },
-                if trig == 1 { ACCENT_CYAN } else { TEXT_PRIMARY },
+                "SC",
+                if trig == 1 { ACCENT_CYAN } else { TEXT_MUTED },
                 hud,
             );
             if trig_clicked {
@@ -699,8 +801,8 @@ impl EqEditor {
                 );
             }
 
-            // Sleek Cmp/Exp mini-pill flush beside ↔ Free (58 + 2 + 24 = 84px)
-            let mode_r = Rect::new(trig_r.right() + 2.0, trig_r.y, 24.0, 18.0);
+            // Sleek Cmp/Exp mini-pill flush beside SC (44 + 2 + 22 + 2 + 24 = 94px)
+            let mode_r = Rect::new(trig_r.right() + 2.0, free_r.y, 24.0, 18.0);
             let (mode_clicked, _) = proq_button(
                 ui,
                 false,
@@ -741,8 +843,8 @@ impl EqEditor {
 
             let atk = self.plain_param(params, band_param(b, BandField::DynAttackMs));
             let rel = self.plain_param(params, band_param(b, BandField::DynReleaseMs));
-            let atk_r = Rect::new(trig_r.x, row_y + 26.0, 40.0, row_h - 26.0);
-            let rel_r = Rect::new(atk_r.right() + 4.0, row_y + 26.0, 40.0, row_h - 26.0);
+            let atk_r = Rect::new(free_r.x + 4.0, row_y + 26.0, 40.0, row_h - 26.0);
+            let rel_r = Rect::new(atk_r.right() + 6.0, row_y + 26.0, 40.0, row_h - 26.0);
             let ar_ring = Color::rgba(0, 0, 0, 0);
             self.knob_param_hud(
                 ui,
@@ -795,7 +897,7 @@ impl EqEditor {
                 TEXT_MUTED,
                 hud,
             );
-            cx += 108.0;
+            cx += 116.0;
         }
 
         let q_r = Rect::new(cx, row_y + 4.0, 58.0, row_h - 6.0);
@@ -915,7 +1017,11 @@ impl EqEditor {
 
         // Extra bottom strip for Spectral Dynamics (Density slider + Tilt 3 dB/oct toggle)
         if spectral_on {
-            let strip_y = hud.bottom() - 24.0;
+            let strip_y = if trig_free {
+                hud.bottom() - 48.0
+            } else {
+                hud.bottom() - 24.0
+            };
             let strip_r = Rect::new(hud.x + 14.0, strip_y, hud.w - 28.0, 20.0);
             push_cmd(
                 ui,
@@ -1028,6 +1134,136 @@ impl EqEditor {
                     if tilt_on { 0.0 } else { 1.0 },
                 );
             }
+        }
+
+        // Extra bottom strip for Free Side-Chain Filter (LC, HC, Momentary Audition)
+        if trig_free {
+            let strip_y = hud.bottom() - 24.0;
+            let strip_r = Rect::new(hud.x + 14.0, strip_y, hud.w - 28.0, 20.0);
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: strip_r,
+                    radius: 4.0,
+                    color: Color::rgba(20, 22, 30, 215),
+                    clip: hud,
+                },
+            );
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::StrokedRoundedRect {
+                    rect: strip_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: with_alpha(ACCENT_CYAN, 70),
+                    clip: hud,
+                },
+            );
+            draw_text(
+                ui,
+                false,
+                fonts.semibold,
+                8.5,
+                strip_r.x + 8.0,
+                strip_r.y + 4.5,
+                "SC FILTER",
+                ACCENT_CYAN,
+                hud,
+            );
+
+            let mut drag_freq_pill = |id_s: &str, pill_r: Rect, label_prefix: &str, p_idx: usize| {
+                let val_hz = self.plain_param(params, p_idx);
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::FilledRoundedRect {
+                        rect: pill_r,
+                        radius: 3.0,
+                        color: Color::rgba(34, 36, 48, 255),
+                        clip: hud,
+                    },
+                );
+                let wid = widget_id(id_s);
+                if pointer_in(ui, pill_r, false, hud) && ui.input().mouse_just_pressed && ui.active_id.is_none() {
+                    ui.active_id = Some(wid);
+                    self.knob_drag_y = ui.input().mouse_y;
+                    params.begin_edit(p_idx);
+                }
+                if ui.active_id == Some(wid) && ui.input().mouse_down {
+                    let dy = self.knob_drag_y - ui.input().mouse_y;
+                    self.knob_drag_y = ui.input().mouse_y;
+                    let norm = (params.get_normalized(p_idx) + dy * 0.004).clamp(0.0, 1.0);
+                    params.perform_edit(p_idx, norm);
+                    if ui.input().mouse_just_released {
+                        params.end_edit(p_idx);
+                        self.record_user_snapshot();
+                    }
+                }
+                draw_text_centered(
+                    ui,
+                    false,
+                    fonts.regular,
+                    8.5,
+                    pill_r,
+                    &format!("{label_prefix} {}", format_freq_hz(val_hz)),
+                    TEXT_PRIMARY,
+                    hud,
+                );
+            };
+
+            let lc_r = Rect::new(strip_r.x + 76.0, strip_r.y + 2.5, 118.0, 15.0);
+            let hc_r = Rect::new(lc_r.right() + 8.0, strip_r.y + 2.5, 118.0, 15.0);
+            drag_freq_pill("eq_hud_sc_lc", lc_r, "LC", band_param(b, BandField::TriggerLowHz));
+            drag_freq_pill("eq_hud_sc_hc", hc_r, "HC", band_param(b, BandField::TriggerHighHz));
+
+            let aud_r = Rect::new(strip_r.right() - 68.0, strip_r.y + 2.0, 62.0, 16.0);
+            let aud_wid = widget_id("eq_hud_sc_audition");
+            if pointer_in(ui, aud_r, false, hud) && ui.input().mouse_just_pressed && ui.active_id.is_none() {
+                ui.active_id = Some(aud_wid);
+            }
+            let aud_held = ui.active_id == Some(aud_wid) && ui.input().mouse_down;
+            if aud_held {
+                self.audition.set_band(Some(b));
+            } else {
+                self.audition.set_band(None);
+                if ui.active_id == Some(aud_wid) {
+                    ui.active_id = None;
+                }
+            }
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: aud_r,
+                    radius: 3.0,
+                    color: if aud_held {
+                        Color::rgba(32, 68, 86, 255)
+                    } else {
+                        Color::rgba(31, 31, 41, 220)
+                    },
+                    clip: hud,
+                },
+            );
+            draw_headphones_icon(
+                ui,
+                false,
+                Rect::new(aud_r.x + 4.0, aud_r.y + 1.0, 14.0, 14.0),
+                if aud_held { ACCENT_CYAN } else { TEXT_MUTED },
+                hud,
+            );
+            draw_text(
+                ui,
+                false,
+                fonts.semibold,
+                8.5,
+                aud_r.x + 22.0,
+                aud_r.y + 2.5,
+                "Aud",
+                if aud_held { ACCENT_CYAN } else { TEXT_PRIMARY },
+                hud,
+            );
         }
 
         // Popups anchored to Shape / Slope / Placement

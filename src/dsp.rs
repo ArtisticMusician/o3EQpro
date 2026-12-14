@@ -3,7 +3,7 @@ use o3dsp::synthesis::filters::dynamic_eq::DynamicEqMode;
 use o3dsp::synthesis::filters::{
     BandDynamics, ChannelPlacement, CharacterMode, CharacterProcessor, FilterBand, FilterChain,
     FilterShape, LinearPhaseFilterChain, LinearPhaseResolution, NaturalPhaseFilterChain,
-    ProcessingMode, SpectralBandConfig, SpectralDynamicsBank, TriggerSource,
+    ProcessingMode, SpectralBandConfig, SpectralDynamicsBank, TriggerRange, TriggerSource,
 };
 
 use crate::params::{
@@ -35,6 +35,9 @@ struct BandApplied {
     spectral_enabled: bool,
     spectral_density: f32,
     spectral_tilt: bool,
+    trigger_free: bool,
+    trigger_low_hz: f32,
+    trigger_high_hz: f32,
 }
 
 impl BandApplied {
@@ -62,6 +65,9 @@ impl BandApplied {
         spectral_enabled: false,
         spectral_density: 75.0,
         spectral_tilt: true,
+        trigger_free: false,
+        trigger_low_hz: 20.0,
+        trigger_high_hz: 20_000.0,
     };
 }
 
@@ -137,6 +143,8 @@ pub struct EqDsp {
     linear_dirty: bool,
     last_latency_samples: usize,
     latency_changed: bool,
+    audition_band: Option<usize>,
+    last_audition_band: Option<usize>,
     applied: [BandApplied; EQ_BANDS],
 }
 
@@ -169,8 +177,15 @@ impl EqDsp {
             linear_dirty: false,
             last_latency_samples: initial_lat,
             latency_changed: false,
+            audition_band: None,
+            last_audition_band: None,
             applied: [BandApplied::UNINITIALIZED; EQ_BANDS],
         }
+    }
+
+    #[inline]
+    pub fn set_audition_band(&mut self, band: Option<usize>) {
+        self.audition_band = band.filter(|&b| b < EQ_BANDS);
     }
 
     /// Synchronizes all 32 bands from `params`, calling setters only when plain values change.
@@ -194,7 +209,8 @@ impl EqDsp {
             self.character.set_mode(char_mode);
         }
 
-        let mut any_changed = mode_changed || char_changed;
+        let audition_changed = self.audition_band != self.last_audition_band;
+        let mut any_changed = mode_changed || char_changed || audition_changed;
         let mut linear_needs_rebuild = false;
         let mut any_linear_enabled = false;
         let prev_has_linear = self.has_linear_bands;
@@ -290,6 +306,19 @@ impl EqDsp {
                 .get_plain(band_param(i, BandField::SpectralTilt))
                 .unwrap_or(1.0)
                 >= 0.5;
+            let trigger_free = params
+                .get_plain(band_param(i, BandField::TriggerFree))
+                .unwrap_or(0.0)
+                >= 0.5;
+            let trigger_low_hz = params
+                .get_plain(band_param(i, BandField::TriggerLowHz))
+                .unwrap_or(20.0);
+            let trigger_high_hz = params
+                .get_plain(band_param(i, BandField::TriggerHighHz))
+                .unwrap_or(20_000.0);
+
+            let is_aud = self.audition_band == Some(i) && enabled && dyn_enabled;
+            let was_aud = self.last_audition_band == Some(i);
 
             let shape = FilterShape::ALL[shape_idx];
             let spectral_shape_ok = matches!(
@@ -323,6 +352,10 @@ impl EqDsp {
                 || spectral_enabled != applied.spectral_enabled
                 || spectral_density.to_bits() != applied.spectral_density.to_bits()
                 || spectral_tilt != applied.spectral_tilt;
+            let trigger_range_changed = first
+                || trigger_free != applied.trigger_free
+                || trigger_low_hz.to_bits() != applied.trigger_low_hz.to_bits()
+                || trigger_high_hz.to_bits() != applied.trigger_high_hz.to_bits();
             let dyn_changed = first
                 || dyn_enabled != applied.dyn_enabled
                 || dyn_mode != applied.dyn_mode
@@ -332,7 +365,8 @@ impl EqDsp {
                 || dyn_knee_db.to_bits() != applied.dyn_knee_db.to_bits()
                 || dyn_attack_ms.to_bits() != applied.dyn_attack_ms.to_bits()
                 || dyn_release_ms.to_bits() != applied.dyn_release_ms.to_bits()
-                || trigger_source_changed;
+                || trigger_source_changed
+                || trigger_range_changed;
 
             let static_changed = enabled_changed
                 || shape_changed
@@ -344,12 +378,18 @@ impl EqDsp {
                 || placement_changed
                 || solo_changed;
 
-            if static_changed || dyn_changed || phase_changed || mode_changed || spectral_changed {
+            if static_changed
+                || dyn_changed
+                || phase_changed
+                || mode_changed
+                || spectral_changed
+                || (is_aud != was_aud)
+            {
                 any_changed = true;
 
-                let iir_dyn_enabled = dyn_enabled && !spectral_active;
+                let iir_dyn_enabled = dyn_enabled && (!spectral_active || is_aud);
                 let iir_enabled = if is_linear {
-                    enabled && iir_dyn_enabled
+                    (enabled && iir_dyn_enabled) || is_aud
                 } else {
                     enabled
                 };
@@ -378,6 +418,14 @@ impl EqDsp {
                 };
                 let iir_brickwall = if is_linear { false } else { brickwall };
                 let trig = map_trigger_source(trigger_source);
+                let trig_range = if trigger_free {
+                    TriggerRange::Custom {
+                        low_hz: trigger_low_hz.min(trigger_high_hz),
+                        high_hz: trigger_low_hz.max(trigger_high_hz),
+                    }
+                } else {
+                    TriggerRange::Band
+                };
                 let plc = map_placement(placement);
                 let dmode = map_dyn_mode(dyn_mode);
 
@@ -385,6 +433,7 @@ impl EqDsp {
                     if band.is_enabled() != iir_enabled {
                         band.set_enabled(iir_enabled);
                     }
+                    band.set_audition_trigger(is_aud);
                     if shape_changed || phase_changed || force_all {
                         band.set_shape(shape);
                     }
@@ -409,7 +458,7 @@ impl EqDsp {
                     if solo_changed || phase_changed || force_all {
                         band.set_solo(solo);
                     }
-                    if dyn_changed || phase_changed || spectral_changed || force_all {
+                    if dyn_changed || phase_changed || spectral_changed || (is_aud != was_aud) || force_all {
                         let dyn_cfg = BandDynamics {
                             enabled: iir_dyn_enabled,
                             mode: dmode,
@@ -420,10 +469,12 @@ impl EqDsp {
                             attack_ms: dyn_attack_ms,
                             release_ms: dyn_release_ms,
                             trigger_source: trig,
+                            trigger_range: trig_range,
                             ..BandDynamics::default()
                         };
                         let _ = band.set_dynamics(dyn_cfg);
                         band.set_trigger_source(trig);
+                        band.set_trigger_range(trig_range);
                     }
                 };
 
@@ -494,7 +545,7 @@ impl EqDsp {
                         density: (spectral_density * 0.01).clamp(0.0, 1.0),
                         tilt_db_per_oct: if spectral_tilt { 3.0 } else { 0.0 },
                         trigger_source: trig,
-                        trigger_range: o3dsp::synthesis::filters::TriggerRange::Band,
+                        trigger_range: trig_range,
                     },
                 );
 
@@ -529,8 +580,13 @@ impl EqDsp {
                 spectral_enabled,
                 spectral_density,
                 spectral_tilt,
+                trigger_free,
+                trigger_low_hz,
+                trigger_high_hz,
             };
         }
+
+        self.last_audition_band = self.audition_band;
 
         self.processing_mode = mode;
         self.mode_initialized = true;
@@ -638,6 +694,10 @@ impl EqDsp {
     /// Processes a stereo block through the active chain and (when active) linear-phase chain in series (zero-alloc).
     pub fn process_block(&mut self, left: &mut [f32], right: &mut [f32]) {
         if self.processing_mode == ProcessingMode::NaturalPhase {
+            if self.natural_chain.has_audition() {
+                self.natural_chain.process_block(left, right);
+                return;
+            }
             if self.natural_chain.has_solo() {
                 self.natural_chain.process_block(left, right);
                 return;
@@ -648,6 +708,10 @@ impl EqDsp {
             }
             self.natural_chain.process_block(left, right);
         } else {
+            if self.chain.has_audition() {
+                self.chain.process_block(left, right);
+                return;
+            }
             if self.chain.has_solo() {
                 self.chain.process_block(left, right);
                 return;
@@ -676,6 +740,11 @@ impl EqDsp {
         sc_right: &[f32],
     ) {
         if self.processing_mode == ProcessingMode::NaturalPhase {
+            if self.natural_chain.has_audition() {
+                self.natural_chain
+                    .process_block_with_sidechain(left, right, sc_left, sc_right);
+                return;
+            }
             if self.natural_chain.has_solo() {
                 self.natural_chain
                     .process_block_with_sidechain(left, right, sc_left, sc_right);
@@ -688,6 +757,11 @@ impl EqDsp {
             self.natural_chain
                 .process_block_with_sidechain(left, right, sc_left, sc_right);
         } else {
+            if self.chain.has_audition() {
+                self.chain
+                    .process_block_with_sidechain(left, right, sc_left, sc_right);
+                return;
+            }
             if self.chain.has_solo() {
                 self.chain
                     .process_block_with_sidechain(left, right, sc_left, sc_right);

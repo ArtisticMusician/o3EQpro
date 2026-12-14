@@ -6,7 +6,7 @@ use o3crust::params::{
 
 pub const EQ_BANDS: usize = 32;
 pub const MAX_ACTIVE_BANDS: usize = 24;
-pub const PARAMS_PER_BAND: usize = 22;
+pub const PARAMS_PER_BAND: usize = 25;
 pub const GLOBAL_PARAM_COUNT: usize = 8;
 
 pub const BAND_SHAPE_VARIANTS: &[&str] = &[
@@ -300,6 +300,42 @@ const BAND_TEMPLATE: &[ParamTemplate] = &[
         SmoothingStyle::None,
         LimitsFlags::AUTOMATABLE,
     ),
+    ParamTemplate::new(
+        "trigger_free",
+        "Free Trigger",
+        "TrgF",
+        "",
+        ParamRange::Bool,
+        0.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
+    ParamTemplate::new(
+        "trigger_low_hz",
+        "Trigger Low Cut",
+        "TrgL",
+        "Hz",
+        ParamRange::Logarithmic {
+            min: 10.0,
+            max: 30_000.0,
+        },
+        20.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
+    ParamTemplate::new(
+        "trigger_high_hz",
+        "Trigger High Cut",
+        "TrgH",
+        "Hz",
+        ParamRange::Logarithmic {
+            min: 10.0,
+            max: 30_000.0,
+        },
+        20_000.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -327,6 +363,9 @@ pub enum BandField {
     SpectralEnabled = 19,
     SpectralDensity = 20,
     SpectralTilt = 21,
+    TriggerFree = 22,
+    TriggerLowHz = 23,
+    TriggerHighHz = 24,
 }
 
 #[inline]

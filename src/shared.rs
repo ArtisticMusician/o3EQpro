@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
 use o3crust::instance_registry::INSTANCE_STREAM_BINS;
 use o3crust::svg::raster::Color;
@@ -328,4 +328,40 @@ pub fn compute_collisions(
         }
     }
     summary
+}
+
+/// Lock-free momentary sidechain audition state shared between editor and audio thread.
+pub struct AuditionState {
+    band: AtomicU8,
+}
+
+impl AuditionState {
+    const NONE: u8 = u8::MAX;
+
+    pub fn new() -> Self {
+        Self {
+            band: AtomicU8::new(Self::NONE),
+        }
+    }
+
+    #[inline]
+    pub fn set_band(&self, band: Option<usize>) {
+        let v = match band {
+            Some(b) if b < 32 => b as u8,
+            _ => Self::NONE,
+        };
+        self.band.store(v, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn band(&self) -> Option<usize> {
+        let v = self.band.load(Ordering::Acquire);
+        if v == Self::NONE { None } else { Some(v as usize) }
+    }
+}
+
+impl Default for AuditionState {
+    fn default() -> Self {
+        Self::new()
+    }
 }

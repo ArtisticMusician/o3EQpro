@@ -1156,3 +1156,109 @@ fn character_modes_clean_subtle_warm_and_zero_allocs() {
     });
     assert_eq!(allocs, 0, "Character mode process allocated {allocs} times");
 }
+
+#[test]
+fn free_sidechain_filtering_and_audition_across_modes_zero_allocs() {
+    use o3eq::params::PROCESSING_MODE_PARAM;
+
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 512;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(SR, BLOCK);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 0.0).unwrap(); // Bell at 250 Hz
+        p.set_plain(band_param(0, BandField::Frequency), 250.0).unwrap();
+        p.set_plain(band_param(0, BandField::Q), 1.2).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynThresholdDb), -24.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynRatio), 8.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynRangeDb), 12.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynAttackMs), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynReleaseMs), 40.0).unwrap();
+        p.set_plain(band_param(0, BandField::TriggerFree), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::TriggerLowHz), 2_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::TriggerHighHz), 6_000.0).unwrap();
+    }
+
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+
+    // 1. 250 Hz alone does NOT trigger 2-6 kHz SC filter
+    for b in 0..8 {
+        for i in 0..BLOCK {
+            let s = (0.5 * (TAU * 250.0 * (b * BLOCK + i) as f64 / SR).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+    }
+    assert!(
+        adapter.plugin().dsp().dynamics_readout().0.abs() < 0.5,
+        "250 Hz should not trigger 2-6 kHz custom SC"
+    );
+
+    // 2. 3 kHz triggers compression on the 250 Hz band
+    for b in 0..8 {
+        for i in 0..BLOCK {
+            let s = (0.5 * (TAU * 3_000.0 * (b * BLOCK + i) as f64 / SR).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+    }
+    assert!(
+        adapter.plugin().dsp().dynamics_readout().0 < -4.0,
+        "3 kHz should trigger 2-6 kHz custom SC"
+    );
+
+    // 3. Audition outputs filtered trigger signal (passes 3 kHz, attenuates 250 Hz >15 dB)
+    // across Zero Latency (0), Natural Phase (1), and Linear Phase (2) with 0 allocs
+    adapter.plugin().audition_state().set_band(Some(0));
+    for mode in [0.0_f32, 1.0, 2.0] {
+        adapter.plugin().params().set_plain(PROCESSING_MODE_PARAM, mode).unwrap();
+        adapter.plugin_mut().dsp_mut().reset();
+        let mut e250 = 0.0_f64;
+        for b in 0..6 {
+            for i in 0..BLOCK {
+                let s = (0.5 * (TAU * 250.0 * (b * BLOCK + i) as f64 / SR).sin()) as f32;
+                in_l[i] = s;
+                in_r[i] = s;
+            }
+            adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+            if b >= 4 {
+                e250 += out_l.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+        }
+        adapter.plugin_mut().dsp_mut().reset();
+        let mut e3k = 0.0_f64;
+        for b in 0..6 {
+            for i in 0..BLOCK {
+                let s = (0.5 * (TAU * 3_000.0 * (b * BLOCK + i) as f64 / SR).sin()) as f32;
+                in_l[i] = s;
+                in_r[i] = s;
+            }
+            adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+            if b >= 4 {
+                e3k += out_l.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>();
+            }
+        }
+        let diff = 10.0 * (e3k / e250.max(1e-18)).log10();
+        assert!(diff > 15.0, "mode={mode}: Audition 3k vs 250Hz diff={diff} dB");
+    }
+
+    let ((), allocs) = allocations_during(|| {
+        for _ in 0..8 {
+            adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+        }
+    });
+    assert_eq!(allocs, 0, "Free SC Audition allocated {allocs} times");
+}

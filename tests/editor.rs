@@ -1609,3 +1609,103 @@ fn eq_sketch_works_in_instance_list_self_card() {
         .count();
     assert!(enabled_count >= 1, "expected Instance List EQ Sketch to create >=1 band");
 }
+
+#[test]
+fn free_sidechain_hud_and_momentary_audition_export_previews() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 0.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 800.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), -2.5).unwrap();
+        p.set_plain(band_param(0, BandField::Q), 1.2).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynRangeDb), 10.0).unwrap();
+        p.set_plain(band_param(0, BandField::TriggerFree), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::TriggerLowHz), 400.0).unwrap();
+        p.set_plain(band_param(0, BandField::TriggerHighHz), 4_000.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+
+    // Click Band 0 handle (800 Hz, -2.5 dB) to select it and open Free SC HUD
+    let cfg = EqEditor::plot_config();
+    let plot_rect = EqEditor::plot_rect_for(1060.0, 580.0);
+    let inner_rect = Rect::new(
+        plot_rect.x + cfg.padding_left,
+        plot_rect.y + cfg.padding_top,
+        plot_rect.w - cfg.padding_left - cfg.padding_right,
+        plot_rect.h - cfg.padding_top - cfg.padding_bottom,
+    );
+    let xf = PlotTransform {
+        inner_rect,
+        min_freq: cfg.min_freq_hz,
+        max_freq: cfg.max_freq_hz,
+        min_db: -30.0,
+        max_db: 30.0,
+    };
+    click_at(
+        &mut engine,
+        editor.as_mut(),
+        bridge.as_ref(),
+        xf.freq_to_x(800.0),
+        xf.db_to_y(-2.5),
+    );
+
+    // Hold momentary Audition button in the SC FILTER strip
+    let hud = EqEditor::band_hud_rect_for_freq_rows(1060.0, 580.0, true, false, Some(800.0), 1);
+    let aud_x = hud.right() - 14.0 - 30.0;
+    let aud_y = hud.bottom() - 14.0;
+    engine.render_frame(
+        InputState {
+            mouse_x: aud_x,
+            mouse_y: aud_y,
+            mouse_down: true,
+            mouse_just_pressed: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    assert_eq!(adapter.plugin().audition_state().band(), Some(0));
+    write_argb_png(&preview_path("free_sc_hud.png"), 1060, 580, engine.framebuffer());
+
+    // Release Audition -> clears back to None
+    engine.render_frame(
+        InputState {
+            mouse_x: aud_x,
+            mouse_y: aud_y,
+            mouse_down: false,
+            mouse_just_released: true,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+    assert_eq!(adapter.plugin().audition_state().band(), None);
+
+    // Enable Spectral as well -> verify both strips stack cleanly with zero overlap
+    adapter
+        .plugin()
+        .params()
+        .set_plain(band_param(0, BandField::SpectralEnabled), 1.0)
+        .unwrap();
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    write_argb_png(
+        &preview_path("free_sc_spectral_both.png"),
+        1060,
+        580,
+        engine.framebuffer(),
+    );
+}

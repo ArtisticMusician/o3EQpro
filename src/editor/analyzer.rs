@@ -89,10 +89,29 @@ impl EqEditor {
         let dyn_expanded = selected_band
             .map(|b| self.plain_param(params, band_param(b, BandField::DynEnabled)) >= 0.5)
             .unwrap_or(false);
+        let hud_extra_rows = selected_band
+            .map(|b| {
+                if !dyn_expanded {
+                    return 0;
+                }
+                let shp = self.plain_param(params, band_param(b, BandField::Shape)).round() as usize;
+                let spc = matches!(shp, 0 | 1 | 2 | 7 | 8)
+                    && self.plain_param(params, band_param(b, BandField::SpectralEnabled)) >= 0.5;
+                let free = self.plain_param(params, band_param(b, BandField::TriggerFree)) >= 0.5;
+                usize::from(spc) + usize::from(free)
+            })
+            .unwrap_or(0);
         let sel_freq = selected_band
             .map(|b| self.plain_param(params, band_param(b, BandField::Frequency)) as f64);
         let hud_rect = selected_band.map(|_| {
-            Self::band_hud_rect_for_freq(w, h, dyn_expanded, self.keyboard_open, sel_freq)
+            Self::band_hud_rect_for_freq_rows(
+                w,
+                h,
+                dyn_expanded,
+                self.keyboard_open,
+                sel_freq,
+                hud_extra_rows,
+            )
         });
         let piano_btn_r = Self::keyboard_toggle_rect_for(w, h);
         let kb_rect = Self::keyboard_rect_for(w, h);

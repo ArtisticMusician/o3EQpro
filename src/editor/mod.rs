@@ -25,8 +25,8 @@ use o3dsp::synthesis::spectral::log_spectrum::SpectrumFeed;
 
 use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM, band_param};
 use crate::shared::{
-    CollisionSummary, CurveSnapshot, InstanceSharedState, LatencySnapshot, MeterSnapshot,
-    PEER_BINS, SPECTRUM_BINS, compute_collisions,
+    AuditionState, CollisionSummary, CurveSnapshot, InstanceSharedState, LatencySnapshot,
+    MeterSnapshot, PEER_BINS, SPECTRUM_BINS, compute_collisions,
 };
 use crate::state::EqState;
 use theme::{FontSet, PROQ_THEME, ensure_fonts};
@@ -53,6 +53,7 @@ pub struct EqEditor {
     meter_snapshot: Arc<MeterSnapshot>,
     curve_snapshot: Arc<CurveSnapshot>,
     latency_snapshot: Arc<LatencySnapshot>,
+    audition: Arc<AuditionState>,
     instance_shared: Arc<InstanceSharedState>,
     shared_state: Arc<Mutex<EqState>>,
     store: ParamStore,
@@ -317,7 +318,7 @@ impl EqEditor {
     ) -> Rect {
         let plot_rect = Self::plot_rect_for(w, h);
         let cfg = Self::plot_config();
-        let base_w: f32 = if dyn_expanded { 496.0 } else { 380.0 };
+        let base_w: f32 = if dyn_expanded { 508.0 } else { 380.0 };
         let hud_w = base_w.min((plot_rect.w - 24.0).max(320.0));
         let hud_h = (if dyn_expanded { 114.0 } else { 108.0 }) + (extra_rows as f32 * 24.0);
         let bottom_offset = if keyboard_open { PIANO_H + 10.0 } else { 32.0 };
@@ -354,6 +355,7 @@ impl EqEditor {
         meter_snapshot: Arc<MeterSnapshot>,
         curve_snapshot: Arc<CurveSnapshot>,
         latency_snapshot: Arc<LatencySnapshot>,
+        audition: Arc<AuditionState>,
         instance_shared: Arc<InstanceSharedState>,
         shared_state: Arc<Mutex<EqState>>,
         store: ParamStore,
@@ -393,6 +395,7 @@ impl EqEditor {
             meter_snapshot,
             curve_snapshot,
             latency_snapshot,
+            audition,
             instance_shared,
             shared_state,
             store,
@@ -862,6 +865,7 @@ impl PluginEditor for EqEditor {
 
         // 1. Main Canvas or Instance List View
         if self.instance_view_open {
+            self.audition.set_band(None);
             self.draw_instance_list(ui, params, fonts, w, h, &summary);
         } else {
             self.draw_analyzer_view(ui, params, fonts, w, h, &summary);

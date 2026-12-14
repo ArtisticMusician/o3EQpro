@@ -19,7 +19,8 @@ use o3dsp::synthesis::metering::MultiChannelMeter;
 use o3dsp::synthesis::spectral::log_spectrum::{LogSpectrumAnalyzer, SpectrumFeed};
 
 use crate::shared::{
-    CurveSnapshot, InstanceSharedState, LatencySnapshot, MeterSnapshot, PEER_BINS, SPECTRUM_BINS,
+    AuditionState, CurveSnapshot, InstanceSharedState, LatencySnapshot, MeterSnapshot, PEER_BINS,
+    SPECTRUM_BINS,
 };
 
 const FFT_SIZE: usize = 2048;
@@ -43,6 +44,7 @@ pub struct EqPlugin {
     meter_snapshot: Arc<MeterSnapshot>,
     curve_snapshot: Arc<CurveSnapshot>,
     latency_snapshot: Arc<LatencySnapshot>,
+    audition: Arc<AuditionState>,
     instance_handle: InstanceHandle,
     name: String,
     instance_shared: Arc<InstanceSharedState>,
@@ -107,6 +109,11 @@ impl EqPlugin {
     #[inline]
     pub fn latency_snapshot(&self) -> &Arc<LatencySnapshot> {
         &self.latency_snapshot
+    }
+
+    #[inline]
+    pub fn audition_state(&self) -> &Arc<AuditionState> {
+        &self.audition
     }
 
     #[inline]
@@ -203,6 +210,7 @@ impl Plugin for EqPlugin {
         ));
         let dsp = dsp::EqDsp::new(48_000.0);
         let latency_snapshot = Arc::new(LatencySnapshot::new(dsp.latency_samples() as u32));
+        let audition = Arc::new(AuditionState::new());
         Self {
             params,
             dsp,
@@ -219,6 +227,7 @@ impl Plugin for EqPlugin {
             meter_snapshot: Arc::new(MeterSnapshot::new()),
             curve_snapshot: Arc::new(CurveSnapshot::new()),
             latency_snapshot,
+            audition,
             instance_handle,
             name: default_name,
             instance_shared,
@@ -257,6 +266,7 @@ impl Plugin for EqPlugin {
         let meter_snapshot = Arc::clone(&self.meter_snapshot);
         let curve_snapshot = Arc::clone(&self.curve_snapshot);
         let latency_snapshot = Arc::clone(&self.latency_snapshot);
+        let audition = Arc::clone(&self.audition);
         let instance_shared = Arc::clone(&self.instance_shared);
         let shared_state = Arc::clone(&self.shared_state);
         let store = self.params.clone();
@@ -269,6 +279,7 @@ impl Plugin for EqPlugin {
                 Arc::clone(&meter_snapshot),
                 Arc::clone(&curve_snapshot),
                 Arc::clone(&latency_snapshot),
+                Arc::clone(&audition),
                 Arc::clone(&instance_shared),
                 Arc::clone(&shared_state),
                 store.clone(),
@@ -374,6 +385,7 @@ impl Plugin for EqPlugin {
             self.auto_gain.set_target_lufs(auto_gain_target);
         }
 
+        self.dsp.set_audition_band(self.audition.band());
         let changed = self.dsp.sync(&self.params);
         if self.dsp.take_latency_changed() {
             self.latency_snapshot
