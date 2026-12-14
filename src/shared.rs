@@ -386,3 +386,59 @@ impl PeerExtrasRegistry {
         Self::map().lock().ok().and_then(|g| g.get(&id).copied())
     }
 }
+
+/// Lock-free momentary Emphasize (+6 dB track audition boost) state.
+pub struct EmphasizeState {
+    active: AtomicBool,
+}
+
+impl EmphasizeState {
+    pub fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    pub fn set_active(&self, on: bool) {
+        self.active.store(on, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active.load(Ordering::Acquire)
+    }
+}
+
+impl Default for EmphasizeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Process-wide EQ copy/paste clipboard supporting single bands and full EQ state.
+#[derive(Debug, Clone)]
+pub enum EqClipboardPayload {
+    SingleBand(Vec<f32>),
+    FullEq(Vec<f32>),
+}
+
+pub struct EqClipboard;
+
+impl EqClipboard {
+    fn slot() -> &'static Mutex<Option<EqClipboardPayload>> {
+        static SLOT: std::sync::OnceLock<Mutex<Option<EqClipboardPayload>>> =
+            std::sync::OnceLock::new();
+        SLOT.get_or_init(|| Mutex::new(None))
+    }
+
+    pub fn set(payload: EqClipboardPayload) {
+        if let Ok(mut g) = Self::slot().lock() {
+            *g = Some(payload);
+        }
+    }
+
+    pub fn get() -> Option<EqClipboardPayload> {
+        Self::slot().lock().ok().and_then(|g| g.clone())
+    }
+}

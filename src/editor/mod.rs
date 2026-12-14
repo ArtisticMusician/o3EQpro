@@ -26,8 +26,9 @@ use o3dsp::synthesis::spectral::log_spectrum::SpectrumFeed;
 
 use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM, band_param};
 use crate::shared::{
-    AuditionState, CollisionSummary, CurveSnapshot, InstanceSharedState, LatencySnapshot,
-    MeterSnapshot, PEER_BINS, PeerExtrasRegistry, SPECTRUM_BINS, compute_collisions,
+    AuditionState, CollisionSummary, CurveSnapshot, EmphasizeState, EqClipboard,
+    EqClipboardPayload, InstanceSharedState, LatencySnapshot, MeterSnapshot, PEER_BINS,
+    PeerExtrasRegistry, SPECTRUM_BINS, compute_collisions,
 };
 use crate::state::EqState;
 use theme::{FontSet, PROQ_THEME, ensure_fonts};
@@ -55,6 +56,7 @@ pub struct EqEditor {
     curve_snapshot: Arc<CurveSnapshot>,
     latency_snapshot: Arc<LatencySnapshot>,
     audition: Arc<AuditionState>,
+    emphasize: Arc<EmphasizeState>,
     instance_shared: Arc<InstanceSharedState>,
     shared_state: Arc<Mutex<EqState>>,
     store: ParamStore,
@@ -370,6 +372,7 @@ impl EqEditor {
         curve_snapshot: Arc<CurveSnapshot>,
         latency_snapshot: Arc<LatencySnapshot>,
         audition: Arc<AuditionState>,
+        emphasize: Arc<EmphasizeState>,
         instance_shared: Arc<InstanceSharedState>,
         shared_state: Arc<Mutex<EqState>>,
         store: ParamStore,
@@ -410,6 +413,7 @@ impl EqEditor {
             curve_snapshot,
             latency_snapshot,
             audition,
+            emphasize,
             instance_shared,
             shared_state,
             store,
@@ -752,6 +756,64 @@ impl EqEditor {
         created
     }
 
+    pub fn copy_full_eq_to_clipboard(&self, params: &dyn ParamHost) {
+        let total = EQ_BANDS * crate::params::PARAMS_PER_BAND;
+        let mut vals = Vec::with_capacity(total);
+        for i in 0..total {
+            vals.push(self.plain_param(params, i));
+        }
+        EqClipboard::set(EqClipboardPayload::FullEq(vals));
+    }
+
+    pub fn copy_band_to_clipboard(&self, params: &dyn ParamHost, band: usize) {
+        if band >= EQ_BANDS {
+            return;
+        }
+        let mut vals = Vec::with_capacity(crate::params::PARAMS_PER_BAND);
+        for f in 0..crate::params::PARAMS_PER_BAND {
+            vals.push(self.plain_param(params, band * crate::params::PARAMS_PER_BAND + f));
+        }
+        EqClipboard::set(EqClipboardPayload::SingleBand(vals));
+    }
+
+    pub fn paste_eq_from_clipboard(&mut self, params: &dyn ParamHost) -> bool {
+        let Some(payload) = EqClipboard::get() else {
+            return false;
+        };
+        match payload {
+            EqClipboardPayload::FullEq(vals) => {
+                let n = vals.len().min(EQ_BANDS * crate::params::PARAMS_PER_BAND);
+                for (i, &v) in vals.iter().take(n).enumerate() {
+                    self.commit_instant_raw(params, i, v);
+                }
+                self.resync_present_bands_from_params(params);
+                self.record_user_snapshot();
+                true
+            }
+            EqClipboardPayload::SingleBand(vals) => {
+                let Some(slot) = self.add_band(params) else {
+                    return false;
+                };
+                for (f, &v) in vals.iter().take(crate::params::PARAMS_PER_BAND).enumerate() {
+                    self.commit_instant_raw(params, slot * crate::params::PARAMS_PER_BAND + f, v);
+                }
+                self.commit_instant_raw(params, band_param(slot, BandField::Enabled), 1.0);
+                self.resync_present_bands_from_params(params);
+                self.select_only_band(slot);
+                self.record_user_snapshot();
+                true
+            }
+        }
+    }
+
+    /// Handles drag-and-drop of WAV/AIFF audio files (for EQ Match).
+    pub fn handle_dropped_file(&mut self, path: &std::path::Path, params: &dyn ParamHost) -> bool {
+        if self.load_match_reference_file(path) {
+            return self.apply_eq_match(params) > 0;
+        }
+        false
+    }
+
     #[inline]
     pub(crate) fn any_popup_open(&self, ui: &ImContext) -> bool {
         self.output_popover_open
@@ -1007,6 +1069,7 @@ impl PluginEditor for EqEditor {
             self.audition.set_band(None);
             self.draw_instance_list(ui, params, fonts, w, h, &summary);
         } else {
+            self.emphasize.set_active(false);
             self.draw_analyzer_view(ui, params, fonts, w, h, &summary);
             self.draw_band_hud(ui, params, fonts, w, h);
         }

@@ -11,7 +11,8 @@ use super::sprites::sprites;
 use super::theme::{
     ACCENT_GOLD, ACCENT_RED, BAND_COLORS, BG_CANVAS, FontSet, GRID_MAJOR, GRID_MINOR, TEXT_DIM,
     TEXT_PRIMARY, ZERO_DB_LINE, channel_color, draw_collision_icon, draw_pencil_icon,
-    draw_pin_icon, draw_text_centered, placement_badge, proq_button, push_cmd, with_alpha,
+    draw_pin_icon, draw_text_centered, placement_badge, pointer_in, proq_button, push_cmd,
+    with_alpha,
 };
 use super::{EqEditor, TOP_BAR_H};
 
@@ -46,14 +47,14 @@ impl EqEditor {
 
         let list_r = Rect::new(
             20.0,
-            TOP_BAR_H + 18.0,
+            TOP_BAR_H + 38.0,
             w - 40.0,
-            (h - TOP_BAR_H - 32.0).max(60.0),
+            (h - TOP_BAR_H - 52.0).max(60.0),
         );
         let list_clip = clip.intersect(list_r);
         let query = self.instance_search.text().trim().to_ascii_lowercase();
 
-        let cols = if self.instance_zoom < 0.45 && list_r.w >= 720.0 { 2 } else { 1 };
+        let cols = if self.instance_zoom < 0.35 && list_r.w >= 720.0 { 2 } else { 1 };
         let card_h = (114.0 + self.instance_zoom * 44.0).round();
         let col_gap = 18.0;
         let row_gap = 16.0;
@@ -63,6 +64,109 @@ impl EqEditor {
             (list_r.w - col_gap) * 0.5
         };
         let list_x_offset = if cols == 1 { (list_r.w - card_w) * 0.35 } else { 0.0 };
+
+        // Quick Jump bar above cards
+        let qj_y = TOP_BAR_H + 8.0;
+        let mut qj_x = list_r.x;
+        let self_name = self.instance_shared.name();
+        for (qj_idx, (qj_lbl, target_slot)) in std::iter::once((self_name.clone(), 0usize))
+            .chain(
+                self.peer_meta
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (_, nm))| (nm.clone(), idx + 1)),
+            )
+            .take(8)
+            .enumerate()
+        {
+            let (tw, _) = ui.fonts.measure_text(&qj_lbl, fonts.regular, 9.0);
+            let pw = (tw + 14.0).min(110.0);
+            if qj_x + pw > list_r.right() {
+                break;
+            }
+            let jr = Rect::new(qj_x, qj_y, pw, 20.0);
+            let (j_clk, _) = proq_button(
+                ui,
+                false,
+                &format!("eq_qj_{qj_idx}"),
+                jr,
+                false,
+                Some(Color::rgba(32, 31, 42, 230)),
+                clip,
+            );
+            draw_text_centered(ui, false, fonts.regular, 9.0, jr, &qj_lbl, TEXT_PRIMARY, clip);
+            if j_clk {
+                let row = target_slot / cols;
+                self.instance_scroll_y = (row as f32 * (card_h + row_gap)).max(0.0);
+            }
+            qj_x += pw + 6.0;
+        }
+
+        // Self Copy / Paste / Emphasize pills at top-right of Quick Jump bar
+        let emph_r = Rect::new(list_r.right() - 62.0, qj_y, 62.0, 20.0);
+        let emph_wid = widget_id("eq_inst_emphasize");
+        if pointer_in(ui, emph_r, false, clip) && ui.input().mouse_just_pressed && ui.active_id.is_none() {
+            ui.active_id = Some(emph_wid);
+        }
+        let emph_held = ui.active_id == Some(emph_wid) && ui.input().mouse_down;
+        self.emphasize.set_active(emph_held);
+        if !emph_held && ui.active_id == Some(emph_wid) {
+            ui.active_id = None;
+        }
+        push_cmd(
+            ui,
+            false,
+            DrawCmd::FilledRoundedRect {
+                rect: emph_r,
+                radius: 4.0,
+                color: if emph_held {
+                    Color::rgba(74, 58, 28, 245)
+                } else {
+                    Color::rgba(32, 31, 42, 230)
+                },
+                clip,
+            },
+        );
+        draw_text_centered(
+            ui,
+            false,
+            fonts.semibold,
+            9.0,
+            emph_r,
+            "Emph +6",
+            if emph_held { ACCENT_GOLD } else { TEXT_PRIMARY },
+            clip,
+        );
+
+        let paste_r = Rect::new(emph_r.x - 52.0, qj_y, 46.0, 20.0);
+        let (paste_clk, _) = proq_button(
+            ui,
+            false,
+            "eq_inst_paste",
+            paste_r,
+            false,
+            Some(Color::rgba(32, 31, 42, 230)),
+            clip,
+        );
+        draw_text_centered(ui, false, fonts.regular, 9.0, paste_r, "Paste", TEXT_PRIMARY, clip);
+        if paste_clk {
+            let _ = self.paste_eq_from_clipboard(params);
+        }
+
+        let copy_r = Rect::new(paste_r.x - 50.0, qj_y, 44.0, 20.0);
+        let (copy_clk, _) = proq_button(
+            ui,
+            false,
+            "eq_inst_copy",
+            copy_r,
+            false,
+            Some(Color::rgba(32, 31, 42, 230)),
+            clip,
+        );
+        draw_text_centered(ui, false, fonts.regular, 9.0, copy_r, "Copy", TEXT_PRIMARY, clip);
+        if copy_clk {
+            self.copy_full_eq_to_clipboard(params);
+        }
 
         let total_cards = 1 + self.peer_meta.len();
         let total_rows = (total_cards + cols - 1) / cols;
@@ -105,9 +209,16 @@ impl EqEditor {
             card_slot += 1;
         }
 
-        // Peer cards
-        let peers_snapshot = self.peer_meta.clone();
-        for (p_idx, (peer_id, peer_name)) in peers_snapshot.iter().enumerate() {
+        // Peer cards (pinned peers sorted first)
+        let mut peers_snapshot: Vec<(usize, u64, String)> = self
+            .peer_meta
+            .iter()
+            .enumerate()
+            .map(|(idx, (id, nm))| (idx, *id, nm.clone()))
+            .collect();
+        peers_snapshot.sort_by_key(|(_, id, _)| !self.pinned_peers.contains(id));
+        for (p_idx, peer_id, peer_name) in &peers_snapshot {
+            let p_idx = *p_idx;
             let matches = query.is_empty() || peer_name.to_ascii_lowercase().contains(&query);
             if !matches {
                 continue;

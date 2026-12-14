@@ -19,8 +19,8 @@ use o3dsp::synthesis::metering::MultiChannelMeter;
 use o3dsp::synthesis::spectral::log_spectrum::{LogSpectrumAnalyzer, SpectrumFeed};
 
 use crate::shared::{
-    AuditionState, CurveSnapshot, InstanceSharedState, LatencySnapshot, MeterSnapshot, PEER_BINS,
-    SPECTRUM_BINS,
+    AuditionState, CurveSnapshot, EmphasizeState, InstanceSharedState, LatencySnapshot,
+    MeterSnapshot, PEER_BINS, SPECTRUM_BINS,
 };
 
 const FFT_SIZE: usize = 2048;
@@ -45,6 +45,7 @@ pub struct EqPlugin {
     curve_snapshot: Arc<CurveSnapshot>,
     latency_snapshot: Arc<LatencySnapshot>,
     audition: Arc<AuditionState>,
+    emphasize: Arc<EmphasizeState>,
     instance_handle: InstanceHandle,
     name: String,
     instance_shared: Arc<InstanceSharedState>,
@@ -114,6 +115,11 @@ impl EqPlugin {
     #[inline]
     pub fn audition_state(&self) -> &Arc<AuditionState> {
         &self.audition
+    }
+
+    #[inline]
+    pub fn emphasize_state(&self) -> &Arc<EmphasizeState> {
+        &self.emphasize
     }
 
     #[inline]
@@ -211,6 +217,7 @@ impl Plugin for EqPlugin {
         let dsp = dsp::EqDsp::new(48_000.0);
         let latency_snapshot = Arc::new(LatencySnapshot::new(dsp.latency_samples() as u32));
         let audition = Arc::new(AuditionState::new());
+        let emphasize = Arc::new(EmphasizeState::new());
         Self {
             params,
             dsp,
@@ -228,6 +235,7 @@ impl Plugin for EqPlugin {
             curve_snapshot: Arc::new(CurveSnapshot::new()),
             latency_snapshot,
             audition,
+            emphasize,
             instance_handle,
             name: default_name,
             instance_shared,
@@ -267,6 +275,7 @@ impl Plugin for EqPlugin {
         let curve_snapshot = Arc::clone(&self.curve_snapshot);
         let latency_snapshot = Arc::clone(&self.latency_snapshot);
         let audition = Arc::clone(&self.audition);
+        let emphasize = Arc::clone(&self.emphasize);
         let instance_shared = Arc::clone(&self.instance_shared);
         let shared_state = Arc::clone(&self.shared_state);
         let store = self.params.clone();
@@ -280,6 +289,7 @@ impl Plugin for EqPlugin {
                 Arc::clone(&curve_snapshot),
                 Arc::clone(&latency_snapshot),
                 Arc::clone(&audition),
+                Arc::clone(&emphasize),
                 Arc::clone(&instance_shared),
                 Arc::clone(&shared_state),
                 store.clone(),
@@ -492,6 +502,13 @@ impl Plugin for EqPlugin {
                 for i in 0..chunk {
                     self.scratch_l[i] *= output_gain;
                     self.scratch_r[i] *= output_gain;
+                }
+            }
+
+            if self.emphasize.is_active() {
+                for i in 0..chunk {
+                    self.scratch_l[i] *= 2.0;
+                    self.scratch_r[i] *= 2.0;
                 }
             }
 

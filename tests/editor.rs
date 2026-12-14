@@ -1765,6 +1765,7 @@ fn eq_match_from_wav_and_analyzer_panel_creates_editable_bands() {
         Arc::clone(adapter.plugin().curve_snapshot()),
         Arc::clone(adapter.plugin().latency_snapshot()),
         Arc::clone(adapter.plugin().audition_state()),
+        Arc::clone(adapter.plugin().emphasize_state()),
         o3eq::shared::InstanceSharedState::new(adapter.plugin().instance_id(), "Test").into(),
         Arc::clone(adapter.plugin().shared_state()),
         adapter.plugin().params().clone(),
@@ -1821,4 +1822,63 @@ fn linear_phase_resolution_popup_exports_preview() {
         580,
         engine.framebuffer(),
     );
+}
+
+#[test]
+fn instance_list_improved_copy_paste_and_emphasize_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter1 = PluginAdapter::<EqPlugin>::new();
+    adapter1.initialize();
+    adapter1.setup_processing(48_000.0, 512);
+    adapter1.set_active(true);
+    adapter1.plugin().params().set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+    adapter1.plugin().params().set_plain(band_param(0, BandField::Frequency), 1_500.0).unwrap();
+    adapter1.plugin().params().set_plain(band_param(0, BandField::Gain), 6.0).unwrap();
+
+    let mut adapter2 = PluginAdapter::<EqPlugin>::new();
+    adapter2.initialize();
+    adapter2.setup_processing(48_000.0, 512);
+    adapter2.set_active(true);
+
+    let bridge1 = ParamGestureBridge::from_store(adapter1.plugin().params());
+    let ed1 = EqEditor::new(
+        Arc::clone(adapter1.plugin().spectrum_feed()),
+        Arc::clone(adapter1.plugin().pre_spectrum_feed()),
+        Arc::clone(adapter1.plugin().meter_snapshot()),
+        Arc::clone(adapter1.plugin().curve_snapshot()),
+        Arc::clone(adapter1.plugin().latency_snapshot()),
+        Arc::clone(adapter1.plugin().audition_state()),
+        Arc::clone(adapter1.plugin().emphasize_state()),
+        o3eq::shared::InstanceSharedState::new(adapter1.plugin().instance_id(), "Track A").into(),
+        Arc::clone(adapter1.plugin().shared_state()),
+        adapter1.plugin().params().clone(),
+        *adapter1.plugin().curve_freqs(),
+        eq_param_infos(),
+    );
+    ed1.copy_full_eq_to_clipboard(bridge1.as_ref());
+
+    let bridge2 = ParamGestureBridge::from_store(adapter2.plugin().params());
+    let mut ed2 = EqEditor::new(
+        Arc::clone(adapter2.plugin().spectrum_feed()),
+        Arc::clone(adapter2.plugin().pre_spectrum_feed()),
+        Arc::clone(adapter2.plugin().meter_snapshot()),
+        Arc::clone(adapter2.plugin().curve_snapshot()),
+        Arc::clone(adapter2.plugin().latency_snapshot()),
+        Arc::clone(adapter2.plugin().audition_state()),
+        Arc::clone(adapter2.plugin().emphasize_state()),
+        o3eq::shared::InstanceSharedState::new(adapter2.plugin().instance_id(), "Track B").into(),
+        Arc::clone(adapter2.plugin().shared_state()),
+        adapter2.plugin().params().clone(),
+        *adapter2.plugin().curve_freqs(),
+        eq_param_infos(),
+    );
+    assert!(ed2.paste_eq_from_clipboard(bridge2.as_ref()));
+    assert_eq!(adapter2.plugin().params().get_plain(band_param(0, BandField::Enabled)), Some(1.0));
+    assert!((adapter2.plugin().params().get_plain(band_param(0, BandField::Gain)).unwrap() - 6.0).abs() < 0.01);
+
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    let inst_r = EqEditor::instance_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, &mut ed2, bridge2.as_ref(), inst_r.x + inst_r.w * 0.5, inst_r.y + inst_r.h * 0.5);
+    engine.render_frame(InputState::default(), |ui| ed2.draw_imgui(ui, bridge2.as_ref()));
+    write_argb_png(&preview_path("instance_list_improved.png"), 1060, 580, engine.framebuffer());
 }
