@@ -1998,3 +1998,70 @@ fn speaker_matrix_popup_exports_preview() {
     click_at(&mut engine, editor.as_mut(), bridge.as_ref(), hud.right() - 48.0, hud.y + 48.0);
     write_argb_png(&preview_path("speaker_matrix_popup.png"), 1060, 580, engine.framebuffer());
 }
+
+#[test]
+fn midi_learn_binds_cc_and_modulates_param() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 1_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 0.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    engine.render_frame(InputState::default(), |ui| editor.draw_imgui(ui, bridge.as_ref()));
+
+    // Select band 0 so HUD is visible
+    let cfg = EqEditor::plot_config();
+    let plot_rect = EqEditor::plot_rect_for(1060.0, 580.0);
+    let xf = PlotTransform {
+        inner_rect: Rect::new(
+            plot_rect.x + cfg.padding_left,
+            plot_rect.y + cfg.padding_top,
+            plot_rect.w - cfg.padding_left - cfg.padding_right,
+            plot_rect.h - cfg.padding_top - cfg.padding_bottom,
+        ),
+        min_freq: cfg.min_freq_hz,
+        max_freq: cfg.max_freq_hz,
+        min_db: -30.0,
+        max_db: 30.0,
+    };
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), xf.freq_to_x(1_000.0), xf.db_to_y(0.0));
+
+    // Open MIDI Learn popup and enable MIDI Learn mode
+    let midi_r = EqEditor::midi_btn_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), midi_r.x + midi_r.w * 0.5, midi_r.y + midi_r.h * 0.5);
+    // Toggle button inside popup (pop_r.y = midi_r.y - 98, learn_btn_r at +28..+50 -> midi_r.y - 59)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), midi_r.x + 5.0, midi_r.y - 59.0);
+    // Close popup before clicking HUD knob
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), midi_r.x + midi_r.w * 0.5, midi_r.y + midi_r.h * 0.5);
+
+    // Click the Gain knob in the HUD (cx = hud.x + 154..226, y = hud.y + 18..88) to arm it
+    let hud = EqEditor::band_hud_rect_for_freq(1060.0, 580.0, false, false, Some(1_000.0));
+    let gain_knob_x = hud.x + 190.0;
+    let gain_knob_y = hud.y + 52.0;
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), gain_knob_x, gain_knob_y);
+
+    // Send MIDI CC 74 value 127 -> should bind & set Gain to +30 dB
+    let handled = adapter.plugin_mut().process_midi_cc(0xB0, 74, 127);
+    assert!(handled, "MIDI CC should bind and modulate armed parameter");
+    let gain_hi = adapter.plugin().params().get_plain(band_param(0, BandField::Gain)).unwrap();
+    assert!((gain_hi - 30.0).abs() < 0.5, "expected +30 dB at CC=127, got {gain_hi}");
+
+    let handled_lo = adapter.plugin_mut().process_midi_cc(0xB0, 74, 0);
+    assert!(handled_lo);
+    let gain_lo = adapter.plugin().params().get_plain(band_param(0, BandField::Gain)).unwrap();
+    assert!((gain_lo + 30.0).abs() < 0.5, "expected -30 dB at CC=0, got {gain_lo}");
+
+    // Open MIDI popup again to render bindings list + cyan HUD rings
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), midi_r.x + midi_r.w * 0.5, midi_r.y + midi_r.h * 0.5);
+    write_argb_png(&preview_path("midi_learn_hud.png"), 1060, 580, engine.framebuffer());
+}

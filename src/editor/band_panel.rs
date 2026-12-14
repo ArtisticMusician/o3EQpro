@@ -53,6 +53,10 @@ impl EqEditor {
             ""
         };
 
+        let pid = self.infos[param_idx].id;
+        let is_armed_midi = self.midi_learn_active
+            && self.midi_armed_param_id.as_deref() == Some(pid);
+
         let (changed, is_active, typed) = proq_knob(
             ui,
             false,
@@ -74,6 +78,32 @@ impl EqEditor {
             plain_cur,
             clip,
         );
+
+        if self.midi_learn_active {
+            let ring_col = if is_armed_midi {
+                Color::rgba(92, 200, 255, 240)
+            } else {
+                Color::rgba(92, 200, 255, 110)
+            };
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::StrokedRoundedRect {
+                    rect: Rect::new(rect.x - 2.0, rect.y - 2.0, rect.w + 4.0, rect.h + 4.0),
+                    radius: (rect.w + 4.0) * 0.5,
+                    thickness: if is_armed_midi { 1.6 } else { 1.0 },
+                    color: ring_col,
+                    clip,
+                },
+            );
+            if hovered && ui.input().mouse_just_pressed {
+                if let Ok(mut st) = self.shared_state.lock() {
+                    st.control_mut().start_learn(pid);
+                }
+                self.midi_armed_param_id = Some(pid.to_string());
+                return;
+            }
+        }
 
         if is_active && self.active_knob != Some((param_idx, wid)) {
             if let Some((prev_idx, _)) = self.active_knob.take() {

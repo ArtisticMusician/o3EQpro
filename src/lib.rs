@@ -127,6 +127,21 @@ impl EqPlugin {
         self.dsp.take_latency_changed()
     }
 
+    /// Processes an incoming 3-byte MIDI Control Change message (status `0xB0..=0xBF`),
+    /// learning or modulating the mapped parameter via `ControlMapper`.
+    pub fn process_midi_cc(&mut self, status: u8, data1: u8, data2: u8) -> bool {
+        let Some(ctrl) = o3crust::control_map::ControlMessage::from_midi_cc(status, data1) else {
+            return false;
+        };
+        let norm = (data2.min(127) as f32) / 127.0;
+        let updated = if let Ok(mut st) = self.shared_state.lock() {
+            st.control_mut().handle_control(ctrl, norm, &self.params)
+        } else {
+            self.state.control_mut().handle_control(ctrl, norm, &self.params)
+        };
+        updated.is_some()
+    }
+
     #[inline]
     pub fn curve_freqs(&self) -> &[f64; SPECTRUM_BINS] {
         &self.curve_freqs

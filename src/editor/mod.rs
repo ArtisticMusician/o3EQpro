@@ -167,6 +167,10 @@ pub struct EqEditor {
     match_band_count: usize,
     match_amount: f32,
 
+    // MIDI Learn
+    midi_learn_active: bool,
+    midi_armed_param_id: Option<String>,
+
     grip_state: ResizeGripState,
 }
 
@@ -292,6 +296,11 @@ impl EqEditor {
     pub fn output_btn_rect_for(w: f32, h: f32) -> Rect {
         let tray = Self::bottom_tray_rect_for(w, h);
         Rect::new(tray.right() - 122.0, tray.y + 3.0, 96.0, 20.0)
+    }
+
+    pub fn midi_btn_rect_for(w: f32, h: f32) -> Rect {
+        let tray = Self::bottom_tray_rect_for(w, h);
+        Rect::new(tray.right() - 25.0, tray.y + 3.0, 23.0, 20.0)
     }
 
     pub fn bottom_tray_rect_for(w: f32, h: f32) -> Rect {
@@ -514,6 +523,8 @@ impl EqEditor {
             match_recording_ref: false,
             match_band_count: 8,
             match_amount: 1.0,
+            midi_learn_active: false,
+            midi_armed_param_id: None,
             grip_state: ResizeGripState::default(),
         }
     }
@@ -831,6 +842,7 @@ impl EqEditor {
             || ui.is_popup_open("eq_slope_popup")
             || ui.is_popup_open("eq_placement_popup")
             || ui.is_popup_open("eq_band_ctx")
+            || ui.is_popup_open("eq_midi_popup")
     }
 
     fn sync_ui_curves(&mut self, params: &dyn ParamHost) {

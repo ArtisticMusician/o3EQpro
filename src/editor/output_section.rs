@@ -248,6 +248,7 @@ impl EqEditor {
             self.output_popover_open = false;
             ui.close_popup("eq_analyzer_popup");
             ui.close_popup("eq_char_mode_popup");
+            ui.close_popup("eq_midi_popup");
             if mode_open {
                 ui.close_popup("eq_proc_mode_popup");
             } else {
@@ -346,6 +347,7 @@ impl EqEditor {
             self.output_popover_open = false;
             ui.close_popup("eq_proc_mode_popup");
             ui.close_popup("eq_char_mode_popup");
+            ui.close_popup("eq_midi_popup");
             if ana_open {
                 ui.close_popup("eq_analyzer_popup");
             } else {
@@ -390,6 +392,7 @@ impl EqEditor {
                 self.output_popover_open = false;
                 ui.close_popup("eq_proc_mode_popup");
                 ui.close_popup("eq_analyzer_popup");
+                ui.close_popup("eq_midi_popup");
                 if char_open {
                     ui.close_popup("eq_char_mode_popup");
                 } else {
@@ -469,7 +472,226 @@ impl EqEditor {
             ui.close_popup("eq_analyzer_popup");
             ui.close_popup("eq_proc_mode_popup");
             ui.close_popup("eq_char_mode_popup");
+            ui.close_popup("eq_midi_popup");
             self.output_popover_open = !self.output_popover_open;
+        }
+
+        // 6. MIDI Learn Trigger & Popover
+        let midi_r = Self::midi_btn_rect_for(w, h);
+        let midi_open = ui.is_popup_open("eq_midi_popup");
+        let midi_bindings: Vec<(u8, u8, String)> = self
+            .shared_state
+            .lock()
+            .map(|st| {
+                st.control()
+                    .bindings()
+                    .iter()
+                    .map(|b| (b.control.channel + 1, b.control.cc, b.param_id.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if self.midi_armed_param_id.as_ref().is_some_and(|armed| {
+            midi_bindings.iter().any(|(_, _, pid)| pid == armed)
+        }) {
+            self.midi_armed_param_id = None;
+        }
+        let (midi_clicked, _) = proq_button(
+            ui,
+            false,
+            "eq_bar_midi",
+            midi_r,
+            midi_open || self.midi_learn_active,
+            Some(Color::rgba(0, 0, 0, 0)),
+            clip,
+        );
+        draw_text_centered(
+            ui,
+            false,
+            fonts.semibold,
+            8.5,
+            midi_r,
+            "MIDI",
+            if self.midi_learn_active || midi_open {
+                ACCENT_CYAN
+            } else if !midi_bindings.is_empty() {
+                ACCENT_GOLD
+            } else {
+                TEXT_DIM
+            },
+            clip,
+        );
+        if !midi_bindings.is_empty() {
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: Rect::new(midi_r.x + 7.0, tray.y + 1.5, 9.0, 2.0),
+                    radius: 1.0,
+                    color: if self.midi_learn_active { ACCENT_CYAN } else { ACCENT_GOLD },
+                    clip,
+                },
+            );
+        }
+        if midi_clicked {
+            self.output_popover_open = false;
+            ui.close_popup("eq_analyzer_popup");
+            ui.close_popup("eq_proc_mode_popup");
+            ui.close_popup("eq_char_mode_popup");
+            if midi_open {
+                ui.close_popup("eq_midi_popup");
+            } else {
+                ui.open_popup("eq_midi_popup");
+            }
+        }
+        if self.tooltips_enabled && !midi_open {
+            ui.tooltip("eq_midi_tip", midi_r, "MIDI Learn & CC Mappings");
+        }
+
+        let shown_bindings = midi_bindings.len().min(4);
+        let midi_pop_h = (98.0 + shown_bindings as f32 * 18.0).clamp(98.0, 180.0);
+        if let Some(pop_r) = ui.begin_popup_sized("eq_midi_popup", midi_r, 212.0, midi_pop_h) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                pop_r.x + 10.0,
+                pop_r.y + 8.0,
+                "MIDI Learn",
+                TEXT_PRIMARY,
+                pop_r,
+            );
+            draw_text_right(
+                ui,
+                true,
+                fonts.regular,
+                9.5,
+                pop_r.right() - 10.0,
+                pop_r.y + 9.0,
+                &format!("{} mapped", midi_bindings.len()),
+                if midi_bindings.is_empty() { TEXT_DIM } else { ACCENT_GOLD },
+                pop_r,
+            );
+
+            let learn_btn_r = Rect::new(pop_r.x + 8.0, pop_r.y + 28.0, pop_r.w - 16.0, 22.0);
+            let (learn_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_midi_learn_toggle",
+                learn_btn_r,
+                self.midi_learn_active,
+                None,
+                pop_r,
+            );
+            draw_text_centered(
+                ui,
+                true,
+                fonts.semibold,
+                10.0,
+                learn_btn_r,
+                if self.midi_learn_active {
+                    "MIDI Learn: Active"
+                } else {
+                    "Enable MIDI Learn"
+                },
+                if self.midi_learn_active { ACCENT_CYAN } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if learn_clicked {
+                self.midi_learn_active = !self.midi_learn_active;
+                if !self.midi_learn_active {
+                    self.midi_armed_param_id = None;
+                    if let Ok(mut st) = self.shared_state.lock() {
+                        st.control_mut().cancel_learn();
+                    }
+                }
+            }
+
+            let status_txt = if let Some(armed) = &self.midi_armed_param_id {
+                format!("Armed: {armed}")
+            } else if self.midi_learn_active {
+                "Click any HUD knob to arm".to_string()
+            } else {
+                "Send MIDI CC to control mapped knobs".to_string()
+            };
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                9.0,
+                pop_r.x + 10.0,
+                pop_r.y + 54.0,
+                &status_txt,
+                if self.midi_armed_param_id.is_some() {
+                    ACCENT_CYAN
+                } else {
+                    TEXT_MUTED
+                },
+                pop_r,
+            );
+
+            for (row, (ch, cc, pid)) in midi_bindings.iter().take(4).enumerate() {
+                let ry = pop_r.y + 72.0 + row as f32 * 18.0;
+                draw_text(
+                    ui,
+                    true,
+                    fonts.regular,
+                    9.0,
+                    pop_r.x + 10.0,
+                    ry,
+                    &format!("Ch{ch} CC{cc} -> {pid}"),
+                    TEXT_PRIMARY,
+                    pop_r,
+                );
+            }
+
+            let clr_r = Rect::new(pop_r.x + 8.0, pop_r.bottom() - 26.0, pop_r.w - 16.0, 20.0);
+            let (clr_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_midi_clear_all",
+                clr_r,
+                false,
+                None,
+                pop_r,
+            );
+            draw_text_centered(
+                ui,
+                true,
+                fonts.regular,
+                9.5,
+                clr_r,
+                "Clear All Mappings",
+                if midi_bindings.is_empty() { TEXT_DIM } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if clr_clicked && !midi_bindings.is_empty() {
+                if let Ok(mut st) = self.shared_state.lock() {
+                    st.control_mut().clear_all();
+                }
+            }
+            ui.end_popup();
         }
 
         // Floating Character Mode Popup (Clean | Subtle | Warm)
