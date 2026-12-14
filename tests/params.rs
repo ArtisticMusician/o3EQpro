@@ -201,6 +201,27 @@ fn processing_mode_param_enum_and_clamping() {
 }
 
 #[test]
+fn character_mode_param_enum_and_clamping() {
+    use o3eq::params::{CHARACTER_MODE_PARAM, CHARACTER_MODE_VARIANTS};
+
+    let infos = eq_param_infos();
+    let info = &infos[CHARACTER_MODE_PARAM];
+    assert_eq!(info.id, "character_mode");
+    assert_eq!(info.default_plain, 0.0);
+    match info.range {
+        ParamRange::Enum { variants } => assert_eq!(variants, CHARACTER_MODE_VARIANTS),
+        other => panic!("expected Enum range, got {other:?}"),
+    }
+
+    let store = ParamStore::new(infos);
+    assert_eq!(store.get_plain(CHARACTER_MODE_PARAM), Some(0.0));
+    store.set_plain(CHARACTER_MODE_PARAM, 2.0).unwrap();
+    assert_eq!(store.get_plain(CHARACTER_MODE_PARAM), Some(2.0));
+    store.set_plain(CHARACTER_MODE_PARAM, 9.0).unwrap();
+    assert_eq!(store.get_plain(CHARACTER_MODE_PARAM), Some(2.0));
+}
+
+#[test]
 fn eq_param_infos_returns_same_static_pointer() {
     let first = eq_param_infos();
     let second = eq_param_infos();

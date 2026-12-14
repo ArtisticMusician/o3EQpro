@@ -1,12 +1,14 @@
 use o3crust::params::ParamStore;
 use o3dsp::synthesis::filters::dynamic_eq::DynamicEqMode;
 use o3dsp::synthesis::filters::{
-    BandDynamics, ChannelPlacement, FilterBand, FilterChain, FilterShape, LinearPhaseFilterChain,
-    LinearPhaseResolution, NaturalPhaseFilterChain, ProcessingMode, SpectralBandConfig,
-    SpectralDynamicsBank, TriggerSource,
+    BandDynamics, ChannelPlacement, CharacterMode, CharacterProcessor, FilterBand, FilterChain,
+    FilterShape, LinearPhaseFilterChain, LinearPhaseResolution, NaturalPhaseFilterChain,
+    ProcessingMode, SpectralBandConfig, SpectralDynamicsBank, TriggerSource,
 };
 
-use crate::params::{BandField, EQ_BANDS, PROCESSING_MODE_PARAM, band_param};
+use crate::params::{
+    BandField, CHARACTER_MODE_PARAM, EQ_BANDS, PROCESSING_MODE_PARAM, band_param,
+};
 
 #[derive(Debug, Clone, Copy)]
 struct BandApplied {
@@ -101,6 +103,15 @@ fn map_processing_mode(idx: usize) -> ProcessingMode {
 }
 
 #[inline]
+fn map_character_mode(idx: usize) -> CharacterMode {
+    match idx {
+        1 => CharacterMode::Subtle,
+        2 => CharacterMode::Warm,
+        _ => CharacterMode::Clean,
+    }
+}
+
+#[inline]
 fn clamp_enum_idx(raw: f32, len: usize) -> usize {
     if raw.is_finite() && len > 0 {
         (raw.round() as isize).clamp(0, (len - 1) as isize) as usize
@@ -117,7 +128,9 @@ pub struct EqDsp {
     linear_source_chain: FilterChain,
     linear_chain: LinearPhaseFilterChain,
     spectral_bank: SpectralDynamicsBank,
+    character: CharacterProcessor,
     processing_mode: ProcessingMode,
+    character_mode: CharacterMode,
     mode_initialized: bool,
     has_linear_bands: bool,
     has_spectral_bands: bool,
@@ -139,6 +152,7 @@ impl EqDsp {
         }
         let linear_chain = LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Medium);
         let spectral_bank = SpectralDynamicsBank::new(sample_rate, EQ_BANDS);
+        let character = CharacterProcessor::new(sample_rate);
         let initial_lat = chain.latency_samples();
         Self {
             chain,
@@ -146,7 +160,9 @@ impl EqDsp {
             linear_source_chain,
             linear_chain,
             spectral_bank,
+            character,
             processing_mode: ProcessingMode::ZeroLatency,
+            character_mode: CharacterMode::Clean,
             mode_initialized: false,
             has_linear_bands: false,
             has_spectral_bands: false,
@@ -167,7 +183,18 @@ impl EqDsp {
         let mode = map_processing_mode(mode_idx);
         let mode_changed = !self.mode_initialized || mode != self.processing_mode;
 
-        let mut any_changed = mode_changed;
+        let char_idx = clamp_enum_idx(
+            params.get_plain(CHARACTER_MODE_PARAM).unwrap_or(0.0),
+            3,
+        );
+        let char_mode = map_character_mode(char_idx);
+        let char_changed = !self.mode_initialized || char_mode != self.character_mode;
+        if char_changed {
+            self.character_mode = char_mode;
+            self.character.set_mode(char_mode);
+        }
+
+        let mut any_changed = mode_changed || char_changed;
         let mut linear_needs_rebuild = false;
         let mut any_linear_enabled = false;
         let prev_has_linear = self.has_linear_bands;
@@ -569,6 +596,7 @@ impl EqDsp {
         let _ = self.linear_source_chain.rebuild_for_sample_rate(sample_rate);
         let _ = self.linear_chain.set_sample_rate(sample_rate);
         self.spectral_bank.set_sample_rate(sample_rate);
+        self.character.set_sample_rate(sample_rate);
         if self.has_linear_bands {
             self.linear_dirty = true;
             let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
@@ -588,6 +616,7 @@ impl EqDsp {
         self.linear_source_chain.reset();
         self.linear_chain.reset();
         self.spectral_bank.reset();
+        self.character.reset();
     }
 
     /// Evaluates the combined static magnitude curve across the active chain and linear-phase bands (zero-alloc).
@@ -635,6 +664,7 @@ impl EqDsp {
         if self.has_spectral_bands {
             self.spectral_bank.process_block(left, right);
         }
+        self.character.process_block(left, right);
     }
 
     /// Processes a stereo block with an external sidechain key (zero-alloc).
@@ -677,6 +707,7 @@ impl EqDsp {
             self.spectral_bank
                 .process_block_with_sidechain(left, right, sc_left, sc_right);
         }
+        self.character.process_block(left, right);
     }
 
     /// Processes a single stereo sample pair through the filter chain (zero-alloc).
@@ -692,16 +723,22 @@ impl EqDsp {
         } else {
             (l, r)
         };
-        if self.has_spectral_bands {
+        let (l, r) = if self.has_spectral_bands {
             self.spectral_bank.process_stereo(l, r)
         } else {
             (l, r)
-        }
+        };
+        self.character.process_stereo(l, r)
     }
 
     #[inline]
     pub fn processing_mode(&self) -> ProcessingMode {
         self.processing_mode
+    }
+
+    #[inline]
+    pub fn character_mode(&self) -> CharacterMode {
+        self.character_mode
     }
 
     #[inline]

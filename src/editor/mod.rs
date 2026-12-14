@@ -250,8 +250,14 @@ impl EqEditor {
     pub fn analyzer_btn_rect_for(w: f32, h: f32) -> Rect {
         let tray = Self::bottom_tray_rect_for(w, h);
         let out_r = Self::output_btn_rect_for(w, h);
-        let bw = 136.0_f32.min((out_r.x - 28.0 - (tray.x + tray.w * 0.5 + 68.0)).max(96.0));
-        Rect::new(out_r.x - bw - 28.0, tray.y + 3.0, bw, 20.0)
+        let bw = 132.0_f32.min((out_r.x - 52.0 - (tray.x + tray.w * 0.5 + 68.0)).max(96.0));
+        Rect::new(out_r.x - bw - 52.0, tray.y + 3.0, bw, 20.0)
+    }
+
+    pub fn char_mode_btn_rect_for(w: f32, h: f32) -> Rect {
+        let tray = Self::bottom_tray_rect_for(w, h);
+        let out_r = Self::output_btn_rect_for(w, h);
+        Rect::new(out_r.x - 48.0, tray.y + 3.0, 20.0, 20.0)
     }
 
     pub fn output_btn_rect_for(w: f32, h: f32) -> Rect {
@@ -561,6 +567,7 @@ impl EqEditor {
         self.output_popover_open
             || ui.is_popup_open("eq_preset_popup")
             || ui.is_popup_open("eq_proc_mode_popup")
+            || ui.is_popup_open("eq_char_mode_popup")
             || ui.is_popup_open("eq_analyzer_popup")
             || ui.is_popup_open("eq_shape_popup")
             || ui.is_popup_open("eq_slope_popup")

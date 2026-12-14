@@ -1304,3 +1304,52 @@ fn spectral_dynamics_hud_renders_density_and_tilt_controls() {
         engine.framebuffer(),
     );
 }
+
+#[test]
+fn character_mode_popup_switches_to_warm_and_exports_previews() {
+    use o3eq::params::CHARACTER_MODE_PARAM;
+
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+
+    let char_r = EqEditor::char_mode_btn_rect_for(1060.0, 580.0);
+    click_at(
+        &mut engine,
+        editor.as_mut(),
+        bridge.as_ref(),
+        char_r.x + char_r.w * 0.5,
+        char_r.y + char_r.h * 0.5,
+    );
+    write_argb_png(
+        &preview_path("character_popup.png"),
+        1060,
+        580,
+        engine.framebuffer(),
+    );
+
+    // Click "Warm" (3rd item in 98x84 popup anchored above char_r)
+    let item_x = char_r.x + 20.0;
+    let item_y = char_r.y - 84.0 + 6.0 + 2.0 * 24.0 + 11.0;
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), item_x, item_y);
+
+    assert_eq!(
+        adapter.plugin().params().get_plain(CHARACTER_MODE_PARAM),
+        Some(2.0)
+    );
+    engine.render_frame(InputState::default(), |ui| {
+        editor.draw_imgui(ui, bridge.as_ref())
+    });
+    write_argb_png(
+        &preview_path("character_warm.png"),
+        1060,
+        580,
+        engine.framebuffer(),
+    );
+}

@@ -5,16 +5,17 @@ use o3crust::imgui::widgets::{EditorKey, ImContext, widget_id};
 use o3crust::svg::raster::Color;
 
 use crate::params::{
-    AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM,
-    PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS, band_param,
+    AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, CHARACTER_MODE_PARAM, CHARACTER_MODE_VARIANTS,
+    MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM, PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM,
+    PROCESSING_MODE_VARIANTS, band_param,
 };
 use crate::shared::CollisionSummary;
 
 use super::sprites::sprites;
 use super::theme::{
     ACCENT_CYAN, ACCENT_GOLD, ACCENT_RED, BORDER_POPUP, FontSet, SURFACE_CONTROL, SURFACE_POPUP,
-    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, draw_collision_icon, draw_freeze_icon,
-    draw_peak_grab_icon, draw_phase_invert_icon, draw_power_icon, draw_text,
+    TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, draw_character_icon, draw_collision_icon,
+    draw_freeze_icon, draw_peak_grab_icon, draw_phase_invert_icon, draw_power_icon, draw_text,
     draw_text_centered, draw_text_right, proq_button, proq_knob, push_cmd,
 };
 use super::{
@@ -225,6 +226,7 @@ impl EqEditor {
         if mode_clicked {
             self.output_popover_open = false;
             ui.close_popup("eq_analyzer_popup");
+            ui.close_popup("eq_char_mode_popup");
             if mode_open {
                 ui.close_popup("eq_proc_mode_popup");
             } else {
@@ -322,6 +324,7 @@ impl EqEditor {
         if ana_clicked {
             self.output_popover_open = false;
             ui.close_popup("eq_proc_mode_popup");
+            ui.close_popup("eq_char_mode_popup");
             if ana_open {
                 ui.close_popup("eq_analyzer_popup");
             } else {
@@ -329,10 +332,61 @@ impl EqEditor {
             }
         }
 
-        // Compact LED status icons (Bypass + warm-amber top-rim LED accent) between Analyzer & Output
-        let bypassed = self.plain_param(params, BYPASS_PARAM) >= 0.5;
+        // Character Mode button (Clean | Subtle | Warm)
+        let char_idx = (self.plain_param(params, CHARACTER_MODE_PARAM).round() as usize)
+            .min(CHARACTER_MODE_VARIANTS.len() - 1);
+        let char_r = Self::char_mode_btn_rect_for(w, h);
+        let char_open = ui.is_popup_open("eq_char_mode_popup");
         let out_r = Self::output_btn_rect_for(w, h);
-        let led_r = Rect::new(ana_r.right() + 4.0, bar_y + 5.0, 18.0, 18.0);
+        if char_r.right() < out_r.x - 22.0 {
+            if char_idx > 0 {
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(char_r.x + 3.0, tray.y + 1.5, 14.0, 2.0),
+                        radius: 1.0,
+                        color: if char_idx == 2 {
+                            Color::rgba(255, 148, 56, 235)
+                        } else {
+                            ACCENT_GOLD
+                        },
+                        clip,
+                    },
+                );
+            }
+            let (char_clicked, _) = proq_button(
+                ui,
+                false,
+                "eq_bar_char_mode",
+                char_r,
+                char_open || char_idx > 0,
+                Some(Color::rgba(0, 0, 0, 0)),
+                clip,
+            );
+            draw_character_icon(ui, false, char_r, char_idx, clip);
+            if char_clicked {
+                self.output_popover_open = false;
+                ui.close_popup("eq_proc_mode_popup");
+                ui.close_popup("eq_analyzer_popup");
+                if char_open {
+                    ui.close_popup("eq_char_mode_popup");
+                } else {
+                    ui.open_popup("eq_char_mode_popup");
+                }
+            }
+            if self.tooltips_enabled && !ui.is_popup_open("eq_char_mode_popup") {
+                ui.tooltip(
+                    "eq_char_mode_tip",
+                    char_r,
+                    &format!("Character: {}", CHARACTER_MODE_VARIANTS[char_idx]),
+                );
+            }
+        }
+
+        // Compact LED status icons (Bypass + warm-amber top-rim LED accent) between Character & Output
+        let bypassed = self.plain_param(params, BYPASS_PARAM) >= 0.5;
+        let led_r = Rect::new(out_r.x - 24.0, bar_y + 5.0, 18.0, 18.0);
         if led_r.right() < out_r.x {
             push_cmd(
                 ui,
@@ -393,7 +447,83 @@ impl EqEditor {
         if out_clicked {
             ui.close_popup("eq_analyzer_popup");
             ui.close_popup("eq_proc_mode_popup");
+            ui.close_popup("eq_char_mode_popup");
             self.output_popover_open = !self.output_popover_open;
+        }
+
+        // Floating Character Mode Popup (Clean | Subtle | Warm)
+        if let Some(pop_r) = ui.begin_popup_sized("eq_char_mode_popup", char_r, 98.0, 84.0) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+            for (idx, &label) in CHARACTER_MODE_VARIANTS.iter().enumerate() {
+                let ir = Rect::new(
+                    pop_r.x + 4.0,
+                    pop_r.y + 6.0 + idx as f32 * 24.0,
+                    pop_r.w - 8.0,
+                    22.0,
+                );
+                let is_cur = idx == char_idx;
+                let (clicked, _) = proq_button(
+                    ui,
+                    true,
+                    &format!("eq_cmode_{idx}"),
+                    ir,
+                    is_cur,
+                    None,
+                    pop_r,
+                );
+                if is_cur {
+                    push_cmd(
+                        ui,
+                        true,
+                        DrawCmd::FilledRoundedRect {
+                            rect: Rect::new(ir.x + 6.0, ir.y + 8.5, 5.0, 5.0),
+                            radius: 2.5,
+                            color: if idx == 2 {
+                                Color::rgba(255, 148, 56, 255)
+                            } else {
+                                ACCENT_GOLD
+                            },
+                            clip: pop_r,
+                        },
+                    );
+                }
+                draw_text(
+                    ui,
+                    true,
+                    fonts.regular,
+                    11.0,
+                    ir.x + 16.0,
+                    ir.y + 4.0,
+                    label,
+                    if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY },
+                    pop_r,
+                );
+                if clicked {
+                    self.commit_instant(params, CHARACTER_MODE_PARAM, idx as f32);
+                    ui.close_popup("eq_char_mode_popup");
+                }
+            }
+            ui.end_popup();
         }
 
         // Floating Processing Mode Popup

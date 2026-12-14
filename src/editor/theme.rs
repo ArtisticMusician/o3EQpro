@@ -1311,3 +1311,59 @@ pub fn draw_phase_icon(
         },
     );
 }
+
+pub fn draw_character_icon(
+    ui: &mut ImContext,
+    overlay: bool,
+    rect: Rect,
+    mode_idx: usize,
+    clip: Rect,
+) {
+    let cx = rect.x + rect.w * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let col = match mode_idx {
+        1 => ACCENT_GOLD,
+        2 => Color::rgba(255, 148, 56, 255),
+        _ => TEXT_MUTED,
+    };
+    // Vacuum tube glass envelope + internal filament
+    let tube_r = Rect::new(cx - 4.0, cy - 5.5, 8.0, 9.5);
+    push_cmd(
+        ui,
+        overlay,
+        DrawCmd::StrokedRoundedRect {
+            rect: tube_r,
+            radius: 3.5,
+            thickness: 1.2,
+            color: col,
+            clip,
+        },
+    );
+    push_cmd(
+        ui,
+        overlay,
+        DrawCmd::Line {
+            x0: cx - 3.0,
+            y0: cy + 4.5,
+            x1: cx + 3.0,
+            y1: cy + 4.5,
+            thickness: 1.4,
+            color: col,
+            clip,
+        },
+    );
+    push_cmd(
+        ui,
+        overlay,
+        DrawCmd::Polyline {
+            points: vec![
+                (cx - 1.8, cy + 2.0),
+                (cx, cy - 1.8),
+                (cx + 1.8, cy + 2.0),
+            ],
+            thickness: 1.2,
+            color: col,
+            clip,
+        },
+    );
+}

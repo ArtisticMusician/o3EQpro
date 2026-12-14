@@ -1063,3 +1063,96 @@ fn spectral_dynamics_selectivity_and_zero_allocs() {
     });
     assert_eq!(allocs, 0, "Spectral Dynamics process allocated {allocs} times");
 }
+
+#[test]
+fn character_modes_clean_subtle_warm_and_zero_allocs() {
+    use o3eq::params::CHARACTER_MODE_PARAM;
+
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 512;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(SR, BLOCK);
+    adapter.set_active(true);
+
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+
+    // 1. Clean is bit-identical and 0 latency
+    for i in 0..BLOCK {
+        let s = (0.5 * (TAU * 1_000.0 * i as f64 / SR).sin()) as f32;
+        in_l[i] = s;
+        in_r[i] = s;
+    }
+    adapter.process_slices(
+        &[&in_l[..], &in_r[..]],
+        &mut [&mut out_l[..], &mut out_r[..]],
+        BLOCK,
+        &transport,
+    );
+    assert_eq!(adapter.plugin().latency_samples(), 0);
+    for i in 0..BLOCK {
+        assert_eq!(out_l[i].to_bits(), in_l[i].to_bits());
+    }
+
+    let measure_thd = |adapter: &mut PluginAdapter<EqPlugin>, mode_val: f32| -> f64 {
+        adapter.plugin().params().set_plain(CHARACTER_MODE_PARAM, mode_val).unwrap();
+        let mut l = [0.0_f32; BLOCK];
+        let mut r = [0.0_f32; BLOCK];
+        let mut ol = [0.0_f32; BLOCK];
+        let mut or = [0.0_f32; BLOCK];
+        let mut idx = 0usize;
+        for _ in 0..32 {
+            for i in 0..BLOCK {
+                let s = (0.5 * (TAU * 1_000.0 * (idx + i) as f64 / SR).sin()) as f32;
+                l[i] = s;
+                r[i] = s;
+            }
+            adapter.process_slices(&[&l[..], &r[..]], &mut [&mut ol[..], &mut or[..]], BLOCK, &transport);
+            idx += BLOCK;
+        }
+        let mut re1 = 0.0_f64;
+        let mut im1 = 0.0_f64;
+        let mut re2 = 0.0_f64;
+        let mut im2 = 0.0_f64;
+        let mut re3 = 0.0_f64;
+        let mut im3 = 0.0_f64;
+        // 480 samples = exact 10 integer cycles of 1 kHz at 48 kHz (zero spectral leakage)
+        for i in 0..480 {
+            let t = (idx - BLOCK + i) as f64 / SR;
+            let y = ol[i] as f64;
+            re1 += y * (TAU * 1_000.0 * t).cos();
+            im1 -= y * (TAU * 1_000.0 * t).sin();
+            re2 += y * (TAU * 2_000.0 * t).cos();
+            im2 -= y * (TAU * 2_000.0 * t).sin();
+            re3 += y * (TAU * 3_000.0 * t).cos();
+            im3 -= y * (TAU * 3_000.0 * t).sin();
+        }
+        let h1 = (re1 * re1 + im1 * im1).sqrt().max(1e-12);
+        let h2 = (re2 * re2 + im2 * im2).sqrt();
+        let h3 = (re3 * re3 + im3 * im3).sqrt();
+        (h2 * h2 + h3 * h3).sqrt() / h1
+    };
+
+    let thd_subtle = measure_thd(&mut adapter, 1.0);
+    let thd_warm = measure_thd(&mut adapter, 2.0);
+    assert_eq!(adapter.plugin().latency_samples(), 0);
+    assert!(thd_subtle > 0.0004, "expected Subtle harmonics, got {thd_subtle}");
+    assert!(thd_warm > thd_subtle * 2.0, "expected Warm ({thd_warm}) > 2x Subtle ({thd_subtle})");
+
+    let ((), allocs) = allocations_during(|| {
+        for _ in 0..8 {
+            adapter.process_slices(
+                &[&in_l[..], &in_r[..]],
+                &mut [&mut out_l[..], &mut out_r[..]],
+                BLOCK,
+                &transport,
+            );
+        }
+    });
+    assert_eq!(allocs, 0, "Character mode process allocated {allocs} times");
+}
