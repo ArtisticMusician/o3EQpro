@@ -12,10 +12,10 @@ use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary, PEER_BINS, peer_co
 
 use super::sprites::sprites;
 use super::theme::{
-    ACCENT_GOLD, ACCENT_GOLD_SOFT, ACCENT_RED, BAND_COLORS, BORDER_POPUP, FontSet, GRID_MAJOR,
-    GRID_MINOR, SURFACE_POPUP, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, channel_color, draw_pencil_icon,
-    draw_piano_icon, draw_text, draw_text_centered, draw_text_right, placement_badge, proq_button,
-    push_cmd, with_alpha,
+    ACCENT_CYAN, ACCENT_GOLD, ACCENT_GOLD_SOFT, ACCENT_RED, BAND_COLORS, BORDER_POPUP, FontSet,
+    GRID_MAJOR, GRID_MINOR, SURFACE_POPUP, TEXT_DIM, TEXT_MUTED, TEXT_PRIMARY, channel_color,
+    draw_pencil_icon, draw_piano_icon, draw_text, draw_text_centered, draw_text_right,
+    placement_badge, proq_button, push_cmd, with_alpha,
 };
 use super::{BOTTOM_BAR_H, EQ_RANGE_DB, EqEditor, format_freq_hz};
 
@@ -425,6 +425,8 @@ impl EqEditor {
             // Curved dynamic-range bell fill & ▲/▼ tip arrows (no stick lines!)
             let dyn_on = self.plain_param(params, band_param(b, BandField::DynEnabled)) >= 0.5;
             if dyn_on {
+                let is_spec = matches!(shape_idx, 0 | 1 | 2 | 7 | 8)
+                    && self.plain_param(params, band_param(b, BandField::SpectralEnabled)) >= 0.5;
                 self.scratch_poly.clear();
                 for i in 0..self.disp_freqs.len() {
                     self.scratch_poly.push((
@@ -438,7 +440,7 @@ impl EqEditor {
                     DrawCmd::AlphaRampFill {
                         points: self.scratch_poly.clone(),
                         baseline_y: zero_y,
-                        color: col,
+                        color: if is_spec { ACCENT_CYAN } else { col },
                         top_alpha: 110,
                         bottom_alpha: 14,
                         clip: inner_clip,
@@ -449,8 +451,8 @@ impl EqEditor {
                     false,
                     DrawCmd::Polyline {
                         points: self.scratch_poly.clone(),
-                        thickness: 1.3,
-                        color: with_alpha(col, 165),
+                        thickness: if is_spec { 1.6 } else { 1.3 },
+                        color: with_alpha(if is_spec { ACCENT_CYAN } else { col }, 185),
                         clip: inner_clip,
                     },
                 );
@@ -644,15 +646,19 @@ impl EqEditor {
         } else if !pointer_blocked
             && inner.contains(mx, my)
             && ui.active_id.is_none()
-            && !(ui.input().shift_down || ui.input().ctrl_down)
+            && !ui.input().ctrl_down
         {
             let hit_existing = self.handles.iter().any(|h_item| {
                 let dx = mx - xf.freq_to_x(h_item.freq_hz);
                 let dy = my - xf.db_to_y(h_item.gain_db);
                 dx * dx + dy * dy <= 121.0
             });
-            let should_create = (self.handles.is_empty() && ui.input().mouse_just_pressed)
-                || ui.input().double_clicked;
+            let alt_shift_create =
+                ui.input().alt_down && ui.input().shift_down && ui.input().mouse_just_pressed;
+            let should_create = alt_shift_create
+                || (!ui.input().shift_down
+                    && ((self.handles.is_empty() && ui.input().mouse_just_pressed)
+                        || ui.input().double_clicked));
             if !hit_existing && should_create {
                 let grab_freq = xf.x_to_freq(mx).clamp(10.0, 30_000.0) as f32;
                 let grab_gain = xf.y_to_db(my).clamp(-30.0, 30.0);
@@ -666,6 +672,14 @@ impl EqEditor {
                         grab_freq,
                     );
                     self.commit_instant_raw(params, band_param(b, BandField::Gain), grab_gain);
+                    if alt_shift_create {
+                        self.commit_instant_raw(params, band_param(b, BandField::DynEnabled), 1.0);
+                        self.commit_instant_raw(
+                            params,
+                            band_param(b, BandField::SpectralEnabled),
+                            1.0,
+                        );
+                    }
                     self.record_user_snapshot();
                     before[b] = (
                         grab_freq as f64,
@@ -967,7 +981,7 @@ impl EqEditor {
             let hx = xf.freq_to_x(self.plain_param(params, band_param(ctx_b, BandField::Frequency)) as f64);
             let hy = xf.db_to_y(self.plain_param(params, band_param(ctx_b, BandField::Gain)));
             if let Some(pop_r) =
-                ui.begin_popup_sized("eq_band_ctx", Rect::new(hx, hy, 4.0, 4.0), 148.0, 172.0)
+                ui.begin_popup_sized("eq_band_ctx", Rect::new(hx, hy, 4.0, 4.0), 148.0, 198.0)
             {
                 push_cmd(
                     ui,
@@ -991,11 +1005,14 @@ impl EqEditor {
                     },
                 );
                 let dyn_on = self.plain_param(params, band_param(ctx_b, BandField::DynEnabled)) >= 0.5;
+                let spc_on = dyn_on
+                    && self.plain_param(params, band_param(ctx_b, BandField::SpectralEnabled)) >= 0.5;
                 let solo_on = self.plain_param(params, band_param(ctx_b, BandField::Solo)) >= 0.5;
                 let en_on = self.plain_param(params, band_param(ctx_b, BandField::Enabled)) >= 0.5;
 
                 let items = [
                     ("Make Dynamic", dyn_on),
+                    ("Make Spectral", spc_on),
                     ("Solo Band", solo_on),
                     ("Split Mid/Side", false),
                     ("Split Left/Right", false),
@@ -1013,7 +1030,13 @@ impl EqEditor {
                         ir.x + 8.0,
                         ir.y + 5.0,
                         label,
-                        if i == 5 { ACCENT_RED } else if is_act { ACCENT_GOLD } else { TEXT_PRIMARY },
+                        if i == 6 {
+                            ACCENT_RED
+                        } else if is_act {
+                            if i == 1 { ACCENT_CYAN } else { ACCENT_GOLD }
+                        } else {
+                            TEXT_PRIMARY
+                        },
                         pop_r,
                     );
                     if clicked {
@@ -1023,14 +1046,30 @@ impl EqEditor {
                                 band_param(ctx_b, BandField::DynEnabled),
                                 if dyn_on { 0.0 } else { 1.0 },
                             ),
-                            1 => self.commit_instant(
+                            1 => {
+                                let next = !spc_on;
+                                self.commit_instant_raw(
+                                    params,
+                                    band_param(ctx_b, BandField::SpectralEnabled),
+                                    if next { 1.0 } else { 0.0 },
+                                );
+                                if next && !dyn_on {
+                                    self.commit_instant_raw(
+                                        params,
+                                        band_param(ctx_b, BandField::DynEnabled),
+                                        1.0,
+                                    );
+                                }
+                                self.record_user_snapshot();
+                            }
+                            2 => self.commit_instant(
                                 params,
                                 band_param(ctx_b, BandField::Solo),
                                 if solo_on { 0.0 } else { 1.0 },
                             ),
-                            2 => self.split_band_pair(params, ctx_b, 3, 4),
-                            3 => self.split_band_pair(params, ctx_b, 1, 2),
-                            4 => self.commit_instant(
+                            3 => self.split_band_pair(params, ctx_b, 3, 4),
+                            4 => self.split_band_pair(params, ctx_b, 1, 2),
+                            5 => self.commit_instant(
                                 params,
                                 band_param(ctx_b, BandField::Enabled),
                                 if en_on { 0.0 } else { 1.0 },

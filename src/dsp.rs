@@ -2,7 +2,8 @@ use o3crust::params::ParamStore;
 use o3dsp::synthesis::filters::dynamic_eq::DynamicEqMode;
 use o3dsp::synthesis::filters::{
     BandDynamics, ChannelPlacement, FilterBand, FilterChain, FilterShape, LinearPhaseFilterChain,
-    LinearPhaseResolution, NaturalPhaseFilterChain, ProcessingMode, TriggerSource,
+    LinearPhaseResolution, NaturalPhaseFilterChain, ProcessingMode, SpectralBandConfig,
+    SpectralDynamicsBank, TriggerSource,
 };
 
 use crate::params::{BandField, EQ_BANDS, PROCESSING_MODE_PARAM, band_param};
@@ -29,6 +30,9 @@ struct BandApplied {
     solo: bool,
     brickwall: bool,
     phase: usize,
+    spectral_enabled: bool,
+    spectral_density: f32,
+    spectral_tilt: bool,
 }
 
 impl BandApplied {
@@ -53,6 +57,9 @@ impl BandApplied {
         solo: false,
         brickwall: false,
         phase: 0,
+        spectral_enabled: false,
+        spectral_density: 75.0,
+        spectral_tilt: true,
     };
 }
 
@@ -109,9 +116,11 @@ pub struct EqDsp {
     natural_chain: NaturalPhaseFilterChain,
     linear_source_chain: FilterChain,
     linear_chain: LinearPhaseFilterChain,
+    spectral_bank: SpectralDynamicsBank,
     processing_mode: ProcessingMode,
     mode_initialized: bool,
     has_linear_bands: bool,
+    has_spectral_bands: bool,
     linear_dirty: bool,
     last_latency_samples: usize,
     latency_changed: bool,
@@ -129,15 +138,18 @@ impl EqDsp {
             b.snap_ramp();
         }
         let linear_chain = LinearPhaseFilterChain::new(sample_rate, LinearPhaseResolution::Medium);
+        let spectral_bank = SpectralDynamicsBank::new(sample_rate, EQ_BANDS);
         let initial_lat = chain.latency_samples();
         Self {
             chain,
             natural_chain,
             linear_source_chain,
             linear_chain,
+            spectral_bank,
             processing_mode: ProcessingMode::ZeroLatency,
             mode_initialized: false,
             has_linear_bands: false,
+            has_spectral_bands: false,
             linear_dirty: false,
             last_latency_samples: initial_lat,
             latency_changed: false,
@@ -159,6 +171,7 @@ impl EqDsp {
         let mut linear_needs_rebuild = false;
         let mut any_linear_enabled = false;
         let prev_has_linear = self.has_linear_bands;
+        let prev_has_spectral = self.has_spectral_bands;
 
         for i in 0..EQ_BANDS {
             let applied = &mut self.applied[i];
@@ -239,8 +252,30 @@ impl EqDsp {
                     .unwrap_or(0.0),
                 2,
             );
+            let spectral_enabled = params
+                .get_plain(band_param(i, BandField::SpectralEnabled))
+                .unwrap_or(0.0)
+                >= 0.5;
+            let spectral_density = params
+                .get_plain(band_param(i, BandField::SpectralDensity))
+                .unwrap_or(75.0);
+            let spectral_tilt = params
+                .get_plain(band_param(i, BandField::SpectralTilt))
+                .unwrap_or(1.0)
+                >= 0.5;
 
-            let is_linear = mode == ProcessingMode::LinearPhase || phase == 1;
+            let shape = FilterShape::ALL[shape_idx];
+            let spectral_shape_ok = matches!(
+                shape,
+                FilterShape::Bell
+                    | FilterShape::LowShelf
+                    | FilterShape::HighShelf
+                    | FilterShape::TiltShelf
+                    | FilterShape::FlatTilt
+            );
+            let spectral_active = enabled && dyn_enabled && spectral_enabled && spectral_shape_ok;
+            // Pro-Q 4 p. 14: Spectral mode forces linear-phase processing on that band only.
+            let is_linear = mode == ProcessingMode::LinearPhase || phase == 1 || spectral_active;
             if enabled && is_linear {
                 any_linear_enabled = true;
             }
@@ -257,6 +292,10 @@ impl EqDsp {
             let solo_changed = first || solo != applied.solo;
             let trigger_source_changed = first || trigger_source != applied.trigger_source;
             let phase_changed = first || phase != applied.phase;
+            let spectral_changed = first
+                || spectral_enabled != applied.spectral_enabled
+                || spectral_density.to_bits() != applied.spectral_density.to_bits()
+                || spectral_tilt != applied.spectral_tilt;
             let dyn_changed = first
                 || dyn_enabled != applied.dyn_enabled
                 || dyn_mode != applied.dyn_mode
@@ -278,15 +317,15 @@ impl EqDsp {
                 || placement_changed
                 || solo_changed;
 
-            if static_changed || dyn_changed || phase_changed || mode_changed {
+            if static_changed || dyn_changed || phase_changed || mode_changed || spectral_changed {
                 any_changed = true;
 
+                let iir_dyn_enabled = dyn_enabled && !spectral_active;
                 let iir_enabled = if is_linear {
-                    enabled && dyn_enabled
+                    enabled && iir_dyn_enabled
                 } else {
                     enabled
                 };
-                let shape = FilterShape::ALL[shape_idx];
                 let iir_gain = if is_linear
                     && matches!(
                         shape,
@@ -343,9 +382,9 @@ impl EqDsp {
                     if solo_changed || phase_changed || force_all {
                         band.set_solo(solo);
                     }
-                    if dyn_changed || phase_changed || force_all {
+                    if dyn_changed || phase_changed || spectral_changed || force_all {
                         let dyn_cfg = BandDynamics {
-                            enabled: dyn_enabled,
+                            enabled: iir_dyn_enabled,
                             mode: dmode,
                             threshold_db: dyn_threshold_db,
                             ratio: dyn_ratio,
@@ -409,8 +448,31 @@ impl EqDsp {
                     }
                 }
 
-                if (is_linear && (enabled || enabled_changed || mode_changed))
-                    || ((phase_changed || mode_changed) && !is_linear)
+                // 4. Update SpectralDynamicsBank band
+                self.spectral_bank.set_band(
+                    i,
+                    SpectralBandConfig {
+                        enabled: spectral_active,
+                        shape,
+                        frequency_hz: frequency,
+                        q,
+                        placement: plc,
+                        mode: dmode,
+                        threshold_db: dyn_threshold_db,
+                        ratio: dyn_ratio,
+                        range_db: dyn_range_db,
+                        knee_db: dyn_knee_db,
+                        attack_ms: dyn_attack_ms,
+                        release_ms: dyn_release_ms,
+                        density: (spectral_density * 0.01).clamp(0.0, 1.0),
+                        tilt_db_per_oct: if spectral_tilt { 3.0 } else { 0.0 },
+                        trigger_source: trig,
+                        trigger_range: o3dsp::synthesis::filters::TriggerRange::Band,
+                    },
+                );
+
+                if (is_linear && (enabled || enabled_changed || mode_changed || spectral_changed))
+                    || ((phase_changed || mode_changed || spectral_changed) && !is_linear)
                 {
                     linear_needs_rebuild = true;
                 }
@@ -437,6 +499,9 @@ impl EqDsp {
                 solo,
                 brickwall,
                 phase,
+                spectral_enabled,
+                spectral_density,
+                spectral_tilt,
             };
         }
 
@@ -444,6 +509,10 @@ impl EqDsp {
         self.mode_initialized = true;
         if mode_changed && mode == ProcessingMode::NaturalPhase {
             self.natural_chain.reset();
+        }
+        self.has_spectral_bands = self.spectral_bank.has_active_bands();
+        if !prev_has_spectral && self.has_spectral_bands {
+            self.spectral_bank.reset();
         }
         self.has_linear_bands = mode == ProcessingMode::LinearPhase || any_linear_enabled;
         if self.has_linear_bands
@@ -467,7 +536,7 @@ impl EqDsp {
         any_changed
     }
 
-    /// Total processing latency in samples (active minimum/natural-phase chain + active linear-phase FIR chain).
+    /// Total processing latency in samples (active minimum/natural-phase chain + active linear-phase FIR chain + spectral STFT).
     #[inline]
     pub fn latency_samples(&self) -> usize {
         let lp_lat = if self.has_linear_bands {
@@ -480,7 +549,7 @@ impl EqDsp {
         } else {
             self.chain.latency_samples()
         };
-        base_lat + lp_lat
+        base_lat + lp_lat + self.spectral_bank.latency_samples()
     }
 
     /// Returns and clears whether total latency changed since the previous check.
@@ -499,6 +568,7 @@ impl EqDsp {
         self.natural_chain.rebuild_for_sample_rate(sample_rate);
         let _ = self.linear_source_chain.rebuild_for_sample_rate(sample_rate);
         let _ = self.linear_chain.set_sample_rate(sample_rate);
+        self.spectral_bank.set_sample_rate(sample_rate);
         if self.has_linear_bands {
             self.linear_dirty = true;
             let _ = self.linear_chain.sync_from_chain(&self.linear_source_chain);
@@ -511,12 +581,13 @@ impl EqDsp {
         }
     }
 
-    /// Resets filter states across IIR, Natural Phase, and linear-phase chains.
+    /// Resets filter states across IIR, Natural Phase, linear-phase, and spectral chains.
     pub fn reset(&mut self) {
         self.chain.reset();
         self.natural_chain.reset();
         self.linear_source_chain.reset();
         self.linear_chain.reset();
+        self.spectral_bank.reset();
     }
 
     /// Evaluates the combined static magnitude curve across the active chain and linear-phase bands (zero-alloc).
@@ -561,6 +632,9 @@ impl EqDsp {
         if self.has_linear_bands {
             self.linear_chain.process_block(left, right);
         }
+        if self.has_spectral_bands {
+            self.spectral_bank.process_block(left, right);
+        }
     }
 
     /// Processes a stereo block with an external sidechain key (zero-alloc).
@@ -599,6 +673,10 @@ impl EqDsp {
         if self.has_linear_bands {
             self.linear_chain.process_block(left, right);
         }
+        if self.has_spectral_bands {
+            self.spectral_bank
+                .process_block_with_sidechain(left, right, sc_left, sc_right);
+        }
     }
 
     /// Processes a single stereo sample pair through the filter chain (zero-alloc).
@@ -609,8 +687,13 @@ impl EqDsp {
         } else {
             self.chain.process_stereo(left, right)
         };
-        if self.has_linear_bands {
+        let (l, r) = if self.has_linear_bands {
             self.linear_chain.process_stereo(l, r)
+        } else {
+            (l, r)
+        };
+        if self.has_spectral_bands {
+            self.spectral_bank.process_stereo(l, r)
         } else {
             (l, r)
         }
@@ -651,9 +734,17 @@ impl EqDsp {
         self.has_linear_bands
     }
 
+    #[inline]
+    pub fn has_spectral_bands(&self) -> bool {
+        self.has_spectral_bands
+    }
+
     /// Returns `true` if any enabled band uses an external sidechain trigger.
     #[inline]
     pub fn has_sidechain_band(&self) -> bool {
+        if self.spectral_bank.has_sidechain_band() {
+            return true;
+        }
         let bands = if self.processing_mode == ProcessingMode::NaturalPhase {
             self.natural_chain.bands()
         } else {
@@ -688,6 +779,27 @@ impl EqDsp {
                 let d = band.detector_level_db();
                 if d.is_finite() && d > det {
                     det = d;
+                }
+            }
+        }
+        if self.has_spectral_bands {
+            for i in 0..EQ_BANDS {
+                if self
+                    .spectral_bank
+                    .band_config(i)
+                    .map_or(false, |c| c.enabled)
+                {
+                    let (gl, gr) = self.spectral_bank.band_gain_reduction_db(i);
+                    if gl.abs() > gr_l.abs() {
+                        gr_l = gl;
+                    }
+                    if gr.abs() > gr_r.abs() {
+                        gr_r = gr;
+                    }
+                    let d = self.spectral_bank.band_detector_level_db(i);
+                    if d.is_finite() && d > det {
+                        det = d;
+                    }
                 }
             }
         }

@@ -6,7 +6,7 @@ use o3crust::params::{
 
 pub const EQ_BANDS: usize = 32;
 pub const MAX_ACTIVE_BANDS: usize = 24;
-pub const PARAMS_PER_BAND: usize = 19;
+pub const PARAMS_PER_BAND: usize = 22;
 pub const GLOBAL_PARAM_COUNT: usize = 7;
 
 pub const BAND_SHAPE_VARIANTS: &[&str] = &[
@@ -266,6 +266,39 @@ const BAND_TEMPLATE: &[ParamTemplate] = &[
         SmoothingStyle::None,
         LimitsFlags::AUTOMATABLE.union(LimitsFlags::STEPPED),
     ),
+    ParamTemplate::new(
+        "spectral_enabled",
+        "Spectral",
+        "Spc",
+        "",
+        ParamRange::Bool,
+        0.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
+    ParamTemplate::new(
+        "spectral_density",
+        "Spectral Density",
+        "Den",
+        "%",
+        ParamRange::Linear {
+            min: 0.0,
+            max: 100.0,
+        },
+        75.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
+    ParamTemplate::new(
+        "spectral_tilt",
+        "Spectral Tilt",
+        "STlt",
+        "",
+        ParamRange::Bool,
+        1.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -290,6 +323,9 @@ pub enum BandField {
     Solo = 16,
     Brickwall = 17,
     Phase = 18,
+    SpectralEnabled = 19,
+    SpectralDensity = 20,
+    SpectralTilt = 21,
 }
 
 #[inline]

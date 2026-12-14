@@ -285,11 +285,22 @@ impl EqEditor {
         keyboard_open: bool,
         anchor_freq_hz: Option<f64>,
     ) -> Rect {
+        Self::band_hud_rect_for_freq_rows(w, h, dyn_expanded, keyboard_open, anchor_freq_hz, 0)
+    }
+
+    pub fn band_hud_rect_for_freq_rows(
+        w: f32,
+        h: f32,
+        dyn_expanded: bool,
+        keyboard_open: bool,
+        anchor_freq_hz: Option<f64>,
+        extra_rows: usize,
+    ) -> Rect {
         let plot_rect = Self::plot_rect_for(w, h);
         let cfg = Self::plot_config();
         let base_w: f32 = if dyn_expanded { 496.0 } else { 380.0 };
         let hud_w = base_w.min((plot_rect.w - 24.0).max(320.0));
-        let hud_h = if dyn_expanded { 114.0 } else { 108.0 };
+        let hud_h = (if dyn_expanded { 114.0 } else { 108.0 }) + (extra_rows as f32 * 24.0);
         let bottom_offset = if keyboard_open { PIANO_H + 10.0 } else { 32.0 };
         let center_x = if let Some(f) = anchor_freq_hz {
             let inner_x = plot_rect.x + cfg.padding_left;

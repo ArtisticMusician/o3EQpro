@@ -5,8 +5,8 @@ use o3crust::imgui::widgets::{EditorKey, ImContext, widget_id};
 use o3crust::svg::raster::Color;
 
 use crate::params::{
-    AUTO_GAIN_PARAM, BYPASS_PARAM, MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM,
-    PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS,
+    AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, MAX_ACTIVE_BANDS, MONO_PARAM, OUTPUT_GAIN_PARAM,
+    PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS, band_param,
 };
 use crate::shared::CollisionSummary;
 
@@ -202,6 +202,26 @@ impl EqEditor {
             mode_col,
             clip,
         );
+        let any_spectral = mode_idx != 2
+            && self.active_band_indices.iter().any(|&b| {
+                let dyn_on = self.plain_param(params, band_param(b, BandField::DynEnabled)) >= 0.5;
+                let spc_on =
+                    self.plain_param(params, band_param(b, BandField::SpectralEnabled)) >= 0.5;
+                let shp = self.plain_param(params, band_param(b, BandField::Shape)).round() as usize;
+                dyn_on && spc_on && matches!(shp, 0 | 1 | 2 | 7 | 8)
+            });
+        if any_spectral {
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: Rect::new(mode_r.right() - 7.0, mode_r.y + 7.5, 5.0, 5.0),
+                    radius: 2.5,
+                    color: ACCENT_CYAN,
+                    clip,
+                },
+            );
+        }
         if mode_clicked {
             self.output_popover_open = false;
             ui.close_popup("eq_analyzer_popup");

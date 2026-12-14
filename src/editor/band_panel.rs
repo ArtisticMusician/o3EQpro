@@ -126,8 +126,22 @@ impl EqEditor {
 
         let clip = ui.layout.current_clip();
         let dyn_on = self.plain_param(params, band_param(b, BandField::DynEnabled)) >= 0.5;
+        let shape_idx = (self.plain_param(params, band_param(b, BandField::Shape)).round() as usize)
+            .min(BAND_SHAPE_VARIANTS.len() - 1);
+        let spectral_shape_ok = matches!(shape_idx, 0 | 1 | 2 | 7 | 8);
+        let spectral_on = spectral_shape_ok
+            && dyn_on
+            && self.plain_param(params, band_param(b, BandField::SpectralEnabled)) >= 0.5;
+        let extra_rows = usize::from(spectral_on);
         let sel_freq = self.plain_param(params, band_param(b, BandField::Frequency)) as f64;
-        let hud = Self::band_hud_rect_for_freq(w, h, dyn_on, self.keyboard_open, Some(sel_freq));
+        let hud = Self::band_hud_rect_for_freq_rows(
+            w,
+            h,
+            dyn_on,
+            self.keyboard_open,
+            Some(sel_freq),
+            extra_rows,
+        );
         let band_col = BAND_COLORS[b % BAND_COLORS.len()];
         let spr = sprites();
 
@@ -311,8 +325,44 @@ impl EqEditor {
             self.commit_instant(params, band_param(b, BandField::Phase), if phs == 1 { 0.0 } else { 1.0 });
         }
 
-        let shape_idx = (self.plain_param(params, band_param(b, BandField::Shape)).round() as usize)
-            .min(BAND_SHAPE_VARIANTS.len() - 1);
+        if spectral_shape_ok {
+            let spc_r = Rect::new(phs_r.right() + 4.0, hud.y + 4.0, 28.0, 16.0);
+            let (spc_clicked, _) = proq_button(
+                ui,
+                false,
+                "eq_hud_spectral",
+                spc_r,
+                spectral_on,
+                Some(Color::rgba(0, 0, 0, 0)),
+                hud,
+            );
+            draw_text_centered(
+                ui,
+                false,
+                fonts.semibold,
+                8.5,
+                spc_r,
+                "Spc",
+                if spectral_on { ACCENT_CYAN } else { TEXT_MUTED },
+                hud,
+            );
+            if spc_clicked {
+                let next = !spectral_on;
+                self.commit_instant_raw(
+                    params,
+                    band_param(b, BandField::SpectralEnabled),
+                    if next { 1.0 } else { 0.0 },
+                );
+                if next && !dyn_on {
+                    self.commit_instant_raw(params, band_param(b, BandField::DynEnabled), 1.0);
+                }
+                self.record_user_snapshot();
+            }
+            if self.tooltips_enabled {
+                ui.tooltip("eq_spc_tip", spc_r, "Toggle Spectral Dynamics");
+            }
+        }
+
         if matches!(shape_idx, 3 | 4) {
             let brk = self.plain_param(params, band_param(b, BandField::Brickwall)) >= 0.5;
             let brk_r = Rect::new(phs_r.right() + 4.0, hud.y + 4.0, 26.0, 16.0);
@@ -378,9 +428,9 @@ impl EqEditor {
             return;
         }
 
-        // Main row geometry
+        // Main row geometry (fixed height so extra spectral/SC strips below never squeeze knobs)
         let row_y = hud.y + 24.0;
-        let row_h = hud.h - 30.0;
+        let row_h = (hud.h - 30.0 - extra_rows as f32 * 24.0).max(74.0);
 
         // Left column: sleek inset dark Shape pill + borderless Slope text
         let shape_r = Rect::new(hud.x + 12.0, row_y + 12.0, 72.0, 24.0);
@@ -861,6 +911,123 @@ impl EqEditor {
         }
         if self.tooltips_enabled {
             ui.tooltip("eq_split_tip", split_r, "Split band into Mid/Side pair");
+        }
+
+        // Extra bottom strip for Spectral Dynamics (Density slider + Tilt 3 dB/oct toggle)
+        if spectral_on {
+            let strip_y = hud.bottom() - 24.0;
+            let strip_r = Rect::new(hud.x + 14.0, strip_y, hud.w - 28.0, 20.0);
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: strip_r,
+                    radius: 4.0,
+                    color: Color::rgba(20, 22, 30, 215),
+                    clip: hud,
+                },
+            );
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::StrokedRoundedRect {
+                    rect: strip_r,
+                    radius: 4.0,
+                    thickness: 1.0,
+                    color: with_alpha(ACCENT_CYAN, 70),
+                    clip: hud,
+                },
+            );
+            draw_text(
+                ui,
+                false,
+                fonts.semibold,
+                8.5,
+                strip_r.x + 8.0,
+                strip_r.y + 4.5,
+                "SPECTRAL",
+                ACCENT_CYAN,
+                hud,
+            );
+
+            let den_idx = band_param(b, BandField::SpectralDensity);
+            let mut den_norm = params.get_normalized(den_idx);
+            let den_pct = self.plain_param(params, den_idx);
+            let slider_r = Rect::new(strip_r.x + 74.0, strip_r.y + 3.0, (strip_r.w - 158.0).max(120.0), 14.0);
+            push_cmd(
+                ui,
+                false,
+                DrawCmd::FilledRoundedRect {
+                    rect: slider_r,
+                    radius: 3.0,
+                    color: Color::rgba(34, 36, 48, 255),
+                    clip: hud,
+                },
+            );
+            if den_norm > 0.01 {
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(slider_r.x, slider_r.y, slider_r.w * den_norm, slider_r.h),
+                        radius: 3.0,
+                        color: with_alpha(ACCENT_CYAN, 115),
+                        clip: hud,
+                    },
+                );
+            }
+            let den_wid = widget_id("eq_hud_spec_density");
+            if pointer_in(ui, slider_r, false, hud) && ui.input().mouse_just_pressed && ui.active_id.is_none() {
+                ui.active_id = Some(den_wid);
+                params.begin_edit(den_idx);
+            }
+            if ui.active_id == Some(den_wid) && ui.input().mouse_down {
+                den_norm = ((ui.input().mouse_x - slider_r.x) / slider_r.w.max(1.0)).clamp(0.0, 1.0);
+                params.perform_edit(den_idx, den_norm);
+                if ui.input().mouse_just_released {
+                    params.end_edit(den_idx);
+                    self.record_user_snapshot();
+                }
+            }
+            draw_text_centered(
+                ui,
+                false,
+                fonts.regular,
+                8.5,
+                slider_r,
+                &format!("Density {:.0}%", den_pct),
+                TEXT_PRIMARY,
+                hud,
+            );
+
+            let tilt_on = self.plain_param(params, band_param(b, BandField::SpectralTilt)) >= 0.5;
+            let tilt_r = Rect::new(strip_r.right() - 74.0, strip_r.y + 2.0, 68.0, 16.0);
+            let (tilt_clicked, _) = proq_button(
+                ui,
+                false,
+                "eq_hud_spec_tilt",
+                tilt_r,
+                tilt_on,
+                Some(Color::rgba(31, 31, 41, 220)),
+                hud,
+            );
+            draw_text_centered(
+                ui,
+                false,
+                fonts.semibold,
+                8.5,
+                tilt_r,
+                "Tilt 3dB",
+                if tilt_on { ACCENT_GOLD } else { TEXT_MUTED },
+                hud,
+            );
+            if tilt_clicked {
+                self.commit_instant(
+                    params,
+                    band_param(b, BandField::SpectralTilt),
+                    if tilt_on { 0.0 } else { 1.0 },
+                );
+            }
         }
 
         // Popups anchored to Shape / Slope / Placement

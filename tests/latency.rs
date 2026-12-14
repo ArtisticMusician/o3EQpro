@@ -722,3 +722,37 @@ fn global_processing_mode_transitions_update_reported_latency_and_dirty_flag() {
     assert_eq!(adapter.plugin().latency_samples(), 0);
     assert!(adapter.plugin().latency_snapshot().take_dirty());
 }
+
+#[test]
+fn spectral_dynamics_reports_2048_sample_latency_and_dirty_flag() {
+    use o3eq::params::{BandField, band_param};
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    let zero = [0.0_f32; 512];
+    let mut out_l = [0.0_f32; 512];
+    let mut out_r = [0.0_f32; 512];
+    let transport = TransportInfo::default();
+
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 0);
+    let _ = adapter.plugin().latency_snapshot().take_dirty();
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::SpectralEnabled), 1.0).unwrap();
+    }
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 2048 + 768);
+    assert!(adapter.plugin().latency_snapshot().take_dirty());
+
+    adapter.plugin().params().set_plain(band_param(0, BandField::SpectralEnabled), 0.0).unwrap();
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], 512, &transport);
+    assert_eq!(adapter.plugin().latency_samples(), 0);
+    assert!(adapter.plugin().latency_snapshot().take_dirty());
+}

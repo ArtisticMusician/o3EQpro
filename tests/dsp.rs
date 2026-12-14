@@ -963,3 +963,103 @@ fn natural_phase_matches_analog_response_and_allocates_zero_in_process() {
     });
     assert_eq!(allocs, 0, "Natural Phase process/mode switch allocated {allocs} times");
 }
+
+#[test]
+fn spectral_dynamics_selectivity_and_zero_allocs() {
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 512;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(SR, BLOCK);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 0.0).unwrap(); // Bell
+        p.set_plain(band_param(0, BandField::Frequency), 1_500.0).unwrap();
+        p.set_plain(band_param(0, BandField::Q), 0.7).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynThresholdDb), -24.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynRatio), 8.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynRangeDb), 18.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynAttackMs), 2.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynReleaseMs), 40.0).unwrap();
+        p.set_plain(band_param(0, BandField::SpectralEnabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::SpectralDensity), 95.0).unwrap();
+        p.set_plain(band_param(0, BandField::SpectralTilt), 0.0).unwrap();
+    }
+
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+
+    let mut idx = 0usize;
+    for _ in 0..48 {
+        for i in 0..BLOCK {
+            let t = (idx + i) as f64 / SR;
+            let s = (0.5 * (TAU * 1_000.0 * t).sin() + 0.02 * (TAU * 2_200.0 * t).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+        idx += BLOCK;
+    }
+
+    let mut re1 = 0.0_f64;
+    let mut im1 = 0.0_f64;
+    let mut re2 = 0.0_f64;
+    let mut im2 = 0.0_f64;
+    let mut total_n = 0usize;
+    for _ in 0..16 {
+        for i in 0..BLOCK {
+            let t = (idx + i) as f64 / SR;
+            let s = (0.5 * (TAU * 1_000.0 * t).sin() + 0.02 * (TAU * 2_200.0 * t).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(
+            &[&in_l[..], &in_r[..]],
+            &mut [&mut out_l[..], &mut out_r[..]],
+            BLOCK,
+            &transport,
+        );
+        for &y in &out_l {
+            let t = (idx + total_n % BLOCK) as f64 / SR;
+            let a1 = TAU * 1_000.0 * t;
+            let a2 = TAU * 2_200.0 * t;
+            re1 += y as f64 * a1.cos();
+            im1 -= y as f64 * a1.sin();
+            re2 += y as f64 * a2.cos();
+            im2 -= y as f64 * a2.sin();
+            total_n += 1;
+        }
+        idx += BLOCK;
+    }
+    let amp1 = (re1 * re1 + im1 * im1).sqrt() * 2.0 / total_n as f64;
+    let amp2 = (re2 * re2 + im2 * im2).sqrt() * 2.0 / total_n as f64;
+    let db1 = 20.0 * (amp1 / 0.5).log10();
+    let db2 = 20.0 * (amp2 / 0.02).log10();
+    assert!(db1 < -4.0, "expected 1 kHz compressed >4 dB, got {db1} dB");
+    assert!(db2.abs() < 1.5, "expected quiet 2.2 kHz spared, got {db2} dB");
+
+    let ((), allocs) = allocations_during(|| {
+        for _ in 0..8 {
+            adapter.process_slices(
+                &[&in_l[..], &in_r[..]],
+                &mut [&mut out_l[..], &mut out_r[..]],
+                BLOCK,
+                &transport,
+            );
+        }
+    });
+    assert_eq!(allocs, 0, "Spectral Dynamics process allocated {allocs} times");
+}
