@@ -175,6 +175,11 @@ pub struct EqEditor {
     fullscreen_mode: bool,
     pre_fullscreen_size: (u32, u32),
 
+    // Display intelligence
+    auto_adjust_range: bool,
+    show_param_display: bool,
+    show_curve_preview: bool,
+
     grip_state: ResizeGripState,
 }
 
@@ -309,6 +314,11 @@ impl EqEditor {
 
     pub fn resize_btn_rect_for(w: f32, _h: f32) -> Rect {
         Rect::new(w - 28.0, 6.0, 22.0, 22.0)
+    }
+
+    pub fn range_pill_rect_for(w: f32, h: f32) -> Rect {
+        let pr = Self::plot_rect_for(w, h);
+        Rect::new(pr.right() - 56.0, pr.y + 4.0, 52.0, 16.0)
     }
 
     pub fn bottom_tray_rect_for(w: f32, h: f32) -> Rect {
@@ -537,6 +547,9 @@ impl EqEditor {
             midi_armed_param_id: None,
             fullscreen_mode: prefs.fullscreen,
             pre_fullscreen_size: prefs.preferred_size,
+            auto_adjust_range: prefs.auto_adjust_range,
+            show_param_display: prefs.show_param_display,
+            show_curve_preview: prefs.show_curve_preview,
             grip_state: ResizeGripState::default(),
         }
     }
@@ -856,6 +869,7 @@ impl EqEditor {
             || ui.is_popup_open("eq_band_ctx")
             || ui.is_popup_open("eq_midi_popup")
             || ui.is_popup_open("eq_resize_popup")
+            || ui.is_popup_open("eq_range_popup")
     }
 
     fn sync_ui_curves(&mut self, params: &dyn ParamHost) {
@@ -1104,7 +1118,9 @@ impl PluginEditor for EqEditor {
         } else {
             self.emphasize.set_active(false);
             self.draw_analyzer_view(ui, params, fonts, w, h, &summary);
-            self.draw_band_hud(ui, params, fonts, w, h);
+            if self.show_param_display {
+                self.draw_band_hud(ui, params, fonts, w, h);
+            }
         }
 
         // 2. Right-edge razor-thin stereo meter (always visible in EQ view)

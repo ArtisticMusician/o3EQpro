@@ -9,7 +9,7 @@ use o3crust::svg::raster::Color;
 use o3dsp::synthesis::filters::{fit_eq_sketch, peak_to_filter};
 
 use crate::params::{BAND_SHAPE_VARIANTS, BandField, EQ_BANDS, band_param};
-use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary, PEER_BINS, peer_color};
+use crate::shared::{COLLISION_THRESHOLD_DB, CollisionSummary, PEER_BINS, UiPreferences, peer_color};
 
 use super::sprites::sprites;
 use super::theme::{
@@ -63,10 +63,29 @@ impl EqEditor {
         );
 
         let mut cfg = self.plot_cfg;
-        let range_db = EQ_RANGE_DB[self.eq_range_idx];
+        let effective_range_idx = if self.auto_adjust_range {
+            let max_abs_gain = self
+                .active_band_indices
+                .iter()
+                .filter(|&&b| self.plain_param(params, band_param(b, BandField::Enabled)) >= 0.5)
+                .map(|&b| self.plain_param(params, band_param(b, BandField::Gain)).abs())
+                .fold(0.0_f32, f32::max);
+            if max_abs_gain <= 2.5 {
+                3
+            } else if max_abs_gain <= 5.5 {
+                2
+            } else if max_abs_gain <= 11.5 {
+                1
+            } else {
+                0
+            }
+        } else {
+            self.eq_range_idx
+        };
+        let range_db = EQ_RANGE_DB[effective_range_idx];
         cfg.min_db = -range_db;
         cfg.max_db = range_db;
-        cfg.db_step = match self.eq_range_idx {
+        cfg.db_step = match effective_range_idx {
             0 => 10.0,
             1 => 6.0,
             2 => 3.0,
@@ -115,11 +134,11 @@ impl EqEditor {
         });
         let piano_btn_r = Self::keyboard_toggle_rect_for(w, h);
         let kb_rect = Self::keyboard_rect_for(w, h);
-        let range_pill_r = Rect::new(inner.right() + 1.0, plot_rect.y + 4.0, 32.0, 16.0);
+        let range_pill_r = Self::range_pill_rect_for(w, h);
 
         let mx = ui.input().mouse_x;
         let my = ui.input().mouse_y;
-        let over_hud = hud_rect.map(|r| r.contains(mx, my)).unwrap_or(false);
+        let over_hud = self.show_param_display && hud_rect.map(|r| r.contains(mx, my)).unwrap_or(false);
         let over_kb = self.keyboard_open && kb_rect.contains(mx, my);
         let over_piano_btn = piano_btn_r.contains(mx, my);
         let over_range_pill = range_pill_r.contains(mx, my);
@@ -591,14 +610,19 @@ impl EqEditor {
 
         let _ = summary;
 
-        // Top-right Range Pill
-        let range_lbl = format!("{:.0} dB", range_db);
+        // Top-right Range Pill & Display Intelligence Popover
+        let range_lbl = if self.auto_adjust_range {
+            format!("Auto {:.0} dB", range_db)
+        } else {
+            format!("{:.0} dB", range_db)
+        };
+        let range_open = ui.is_popup_open("eq_range_popup");
         let (range_clicked, _) = proq_button(
             ui,
             false,
             "eq_range_pill",
             range_pill_r,
-            false,
+            range_open || self.auto_adjust_range,
             Some(Color::rgba(44, 37, 26, 210)),
             clip,
         );
@@ -606,14 +630,217 @@ impl EqEditor {
             ui,
             false,
             fonts.semibold,
-            9.5,
+            9.0,
             range_pill_r,
             &range_lbl,
-            ACCENT_GOLD,
+            if self.auto_adjust_range { ACCENT_CYAN } else { ACCENT_GOLD },
             clip,
         );
         if range_clicked {
-            self.eq_range_idx = (self.eq_range_idx + 1) % EQ_RANGE_DB.len();
+            if range_open {
+                ui.close_popup("eq_range_popup");
+            } else {
+                ui.open_popup("eq_range_popup");
+            }
+        }
+        if self.tooltips_enabled && !range_open {
+            ui.tooltip("eq_range_tip", range_pill_r, "Display Range & Preferences");
+        }
+
+        if let Some(pop_r) = ui.begin_popup_sized("eq_range_popup", range_pill_r, 164.0, 206.0) {
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::FilledRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    color: SURFACE_POPUP,
+                    clip: pop_r,
+                },
+            );
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::StrokedRoundedRect {
+                    rect: pop_r,
+                    radius: 6.0,
+                    thickness: 1.0,
+                    color: BORDER_POPUP,
+                    clip: pop_r,
+                },
+            );
+            let auto_r = Rect::new(pop_r.x + 6.0, pop_r.y + 6.0, pop_r.w - 12.0, 22.0);
+            let (auto_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_range_auto",
+                auto_r,
+                self.auto_adjust_range,
+                None,
+                pop_r,
+            );
+            if self.auto_adjust_range {
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(auto_r.x + 6.0, auto_r.y + 8.5, 5.0, 5.0),
+                        radius: 2.5,
+                        color: ACCENT_CYAN,
+                        clip: pop_r,
+                    },
+                );
+            }
+            draw_text(
+                ui,
+                true,
+                fonts.semibold,
+                10.5,
+                auto_r.x + 16.0,
+                auto_r.y + 4.0,
+                "Auto Range",
+                if self.auto_adjust_range { ACCENT_CYAN } else { TEXT_PRIMARY },
+                pop_r,
+            );
+            if auto_clicked {
+                self.auto_adjust_range = !self.auto_adjust_range;
+                UiPreferences::update(|p| p.auto_adjust_range = self.auto_adjust_range);
+            }
+
+            let range_labels = ["±30 dB", "±12 dB", "±6 dB", "±3 dB"];
+            for (idx, &lbl) in range_labels.iter().enumerate() {
+                let ir = Rect::new(pop_r.x + 6.0, pop_r.y + 32.0 + idx as f32 * 24.0, pop_r.w - 12.0, 22.0);
+                let is_cur = !self.auto_adjust_range && self.eq_range_idx == idx;
+                let (clicked, _) = proq_button(
+                    ui,
+                    true,
+                    &format!("eq_range_opt_{idx}"),
+                    ir,
+                    is_cur,
+                    None,
+                    pop_r,
+                );
+                if is_cur {
+                    push_cmd(
+                        ui,
+                        true,
+                        DrawCmd::FilledRoundedRect {
+                            rect: Rect::new(ir.x + 6.0, ir.y + 8.5, 5.0, 5.0),
+                            radius: 2.5,
+                            color: ACCENT_GOLD,
+                            clip: pop_r,
+                        },
+                    );
+                }
+                draw_text(
+                    ui,
+                    true,
+                    fonts.regular,
+                    10.5,
+                    ir.x + 16.0,
+                    ir.y + 4.0,
+                    lbl,
+                    if is_cur { ACCENT_GOLD } else { TEXT_PRIMARY },
+                    pop_r,
+                );
+                if clicked {
+                    self.eq_range_idx = idx;
+                    self.auto_adjust_range = false;
+                    UiPreferences::update(|p| p.auto_adjust_range = false);
+                    ui.close_popup("eq_range_popup");
+                }
+            }
+
+            push_cmd(
+                ui,
+                true,
+                DrawCmd::Line {
+                    x0: pop_r.x + 8.0,
+                    y0: pop_r.y + 132.0,
+                    x1: pop_r.right() - 8.0,
+                    y1: pop_r.y + 132.0,
+                    thickness: 1.0,
+                    color: Color::rgba(255, 255, 255, 16),
+                    clip: pop_r,
+                },
+            );
+
+            let hud_tog_r = Rect::new(pop_r.x + 6.0, pop_r.y + 138.0, pop_r.w - 12.0, 24.0);
+            let (hud_tog_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_range_show_hud",
+                hud_tog_r,
+                self.show_param_display,
+                None,
+                pop_r,
+            );
+            if self.show_param_display {
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(hud_tog_r.x + 6.0, hud_tog_r.y + 9.5, 5.0, 5.0),
+                        radius: 2.5,
+                        color: ACCENT_GOLD,
+                        clip: pop_r,
+                    },
+                );
+            }
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                10.0,
+                hud_tog_r.x + 16.0,
+                hud_tog_r.y + 5.0,
+                "Show Parameter HUD",
+                if self.show_param_display { ACCENT_GOLD } else { TEXT_MUTED },
+                pop_r,
+            );
+            if hud_tog_clicked {
+                self.show_param_display = !self.show_param_display;
+                UiPreferences::update(|p| p.show_param_display = self.show_param_display);
+            }
+
+            let prev_tog_r = Rect::new(pop_r.x + 6.0, pop_r.y + 166.0, pop_r.w - 12.0, 24.0);
+            let (prev_tog_clicked, _) = proq_button(
+                ui,
+                true,
+                "eq_range_curve_prev",
+                prev_tog_r,
+                self.show_curve_preview,
+                None,
+                pop_r,
+            );
+            if self.show_curve_preview {
+                push_cmd(
+                    ui,
+                    true,
+                    DrawCmd::FilledRoundedRect {
+                        rect: Rect::new(prev_tog_r.x + 6.0, prev_tog_r.y + 9.5, 5.0, 5.0),
+                        radius: 2.5,
+                        color: ACCENT_GOLD,
+                        clip: pop_r,
+                    },
+                );
+            }
+            draw_text(
+                ui,
+                true,
+                fonts.regular,
+                10.0,
+                prev_tog_r.x + 16.0,
+                prev_tog_r.y + 5.0,
+                "Curve Previews",
+                if self.show_curve_preview { ACCENT_GOLD } else { TEXT_MUTED },
+                pop_r,
+            );
+            if prev_tog_clicked {
+                self.show_curve_preview = !self.show_curve_preview;
+                UiPreferences::update(|p| p.show_curve_preview = self.show_curve_preview);
+            }
+            ui.end_popup();
         }
 
         // Build handles
@@ -796,6 +1023,39 @@ impl EqEditor {
                 let dy = my - xf.db_to_y(h_item.gain_db);
                 dx * dx + dy * dy <= 121.0
             });
+            if self.show_curve_preview && !hit_existing && !self.sketch_active && self.drag_band.is_none() {
+                let h_freq = xf.x_to_freq(mx).clamp(10.0, 30_000.0);
+                let h_gain = xf.y_to_db(my).clamp(-30.0, 30.0);
+                self.scratch_poly.clear();
+                for s in 0..=64 {
+                    let px = inner.x + (s as f32 / 64.0) * inner.w;
+                    let f = xf.x_to_freq(px);
+                    let oct = (f / h_freq).log2() as f32;
+                    let db = h_gain / (1.0 + (oct * 2.2) * (oct * 2.2));
+                    self.scratch_poly.push((px, xf.db_to_y(db)));
+                }
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::Polyline {
+                        points: self.scratch_poly.clone(),
+                        thickness: 1.4,
+                        color: Color::rgba(245, 200, 90, 72),
+                        clip: inner_clip,
+                    },
+                );
+                push_cmd(
+                    ui,
+                    false,
+                    DrawCmd::StrokedRoundedRect {
+                        rect: Rect::new(mx - 5.0, my - 5.0, 10.0, 10.0),
+                        radius: 5.0,
+                        thickness: 1.0,
+                        color: Color::rgba(245, 200, 90, 110),
+                        clip: inner_clip,
+                    },
+                );
+            }
             let alt_shift_create =
                 ui.input().alt_down && ui.input().shift_down && ui.input().mouse_just_pressed;
             if !hit_existing && !ui.input().shift_down && self.handles.is_empty() && ui.input().mouse_just_pressed {

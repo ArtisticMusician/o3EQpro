@@ -2089,3 +2089,47 @@ fn resize_scale_popup_selects_size_and_exports_preview() {
     assert_eq!(prefs.preferred_size, (1280, 720));
     assert!(!prefs.fullscreen);
 }
+
+#[test]
+fn display_range_popup_auto_range_and_preview() {
+    let _guard = REG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    o3eq::shared::UiPreferences::update(|p| *p = Default::default());
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(48_000.0, 512);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 1_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 4.0).unwrap();
+    }
+
+    let bridge = ParamGestureBridge::from_store(adapter.plugin().params());
+    let mut editor = adapter.plugin().editor_factory().expect("editor factory")();
+    let mut engine = ImmediateGuiEngine::new(1060, 580);
+    engine.render_frame(
+        InputState {
+            mouse_x: 340.0,
+            mouse_y: 220.0,
+            ..Default::default()
+        },
+        |ui| editor.draw_imgui(ui, bridge.as_ref()),
+    );
+
+    let pill_r = EqEditor::range_pill_rect_for(1060.0, 580.0);
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), pill_r.x + pill_r.w * 0.5, pill_r.y + pill_r.h * 0.5);
+    write_argb_png(&preview_path("display_range_popup.png"), 1060, 580, engine.framebuffer());
+
+    // Click "Auto Range" (pop_r.y + 6 + 11 = pill_r.bottom() + 17)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 950.0, pill_r.bottom() + 17.0);
+    assert!(o3eq::shared::UiPreferences::get().auto_adjust_range);
+
+    // Click "Show Parameter HUD" (pop_r.y + 138 + 12 = pill_r.bottom() + 150)
+    click_at(&mut engine, editor.as_mut(), bridge.as_ref(), 950.0, pill_r.bottom() + 150.0);
+    assert!(!o3eq::shared::UiPreferences::get().show_param_display);
+
+    o3eq::shared::UiPreferences::update(|p| *p = Default::default());
+}
