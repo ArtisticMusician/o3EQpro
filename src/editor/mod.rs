@@ -24,7 +24,10 @@ use o3dsp::synthesis::filters::{
 };
 use o3dsp::synthesis::spectral::log_spectrum::SpectrumFeed;
 
-use crate::params::{BandField, EQ_BANDS, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM, band_param};
+use crate::params::{
+    BandField, EQ_BANDS, GAIN_Q_INTERACTION_PARAM, MAX_ACTIVE_BANDS, PROCESSING_MODE_PARAM,
+    band_param,
+};
 use crate::shared::{
     AuditionState, CollisionSummary, CurveSnapshot, EmphasizeState, EqClipboard,
     EqClipboardPayload, InstanceSharedState, LatencySnapshot, MeterSnapshot, PEER_BINS,
@@ -114,6 +117,7 @@ pub struct EqEditor {
     // UI-side per-band & per-channel curve evaluation
     ui_chain: FilterChain,
     ui_chain_sr: f32,
+    ui_gain_q: bool,
     band_curve_db: Vec<Vec<f32>>,
     band_dyn_curve_db: Vec<Vec<f32>>,
     channel_curves_db: Vec<Vec<f32>>,
@@ -467,6 +471,7 @@ impl EqEditor {
             collision_sums: [0.0; PEER_BINS],
             ui_chain,
             ui_chain_sr: 48_000.0,
+            ui_gain_q: false,
             band_curve_db: vec![vec![0.0; DISP_BINS]; EQ_BANDS],
             band_dyn_curve_db: vec![vec![0.0; DISP_BINS]; EQ_BANDS],
             channel_curves_db: vec![vec![0.0; DISP_BINS]; 5],
@@ -831,9 +836,12 @@ impl EqEditor {
     fn sync_ui_curves(&mut self, params: &dyn ParamHost) {
         let mode_idx = (self.plain_param(params, PROCESSING_MODE_PARAM).round() as usize).min(2);
         let target_sr = if mode_idx == 1 { 192_000.0 } else { 48_000.0 };
-        if (target_sr - self.ui_chain_sr).abs() > 1.0 {
+        let gq = self.plain_param(params, GAIN_Q_INTERACTION_PARAM) >= 0.5;
+        if (target_sr - self.ui_chain_sr).abs() > 1.0 || gq != self.ui_gain_q {
             self.ui_chain_sr = target_sr;
+            self.ui_gain_q = gq;
             self.ui_chain.set_sample_rate(target_sr);
+            self.ui_chain.set_gain_q_interaction(gq);
             self.last_band_sig.fill(u64::MAX);
         }
 

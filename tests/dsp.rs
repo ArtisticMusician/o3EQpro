@@ -1262,3 +1262,60 @@ fn free_sidechain_filtering_and_audition_across_modes_zero_allocs() {
     });
     assert_eq!(allocs, 0, "Free SC Audition allocated {allocs} times");
 }
+
+#[test]
+fn gain_q_interaction_and_auto_threshold_in_plugin() {
+    use o3eq::params::GAIN_Q_INTERACTION_PARAM;
+
+    const SR: f64 = 48_000.0;
+    const BLOCK: usize = 512;
+
+    let mut adapter = PluginAdapter::<EqPlugin>::new();
+    adapter.initialize();
+    adapter.setup_processing(SR, BLOCK);
+    adapter.set_active(true);
+
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Enabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::Shape), 0.0).unwrap();
+        p.set_plain(band_param(0, BandField::Frequency), 1_000.0).unwrap();
+        p.set_plain(band_param(0, BandField::Gain), 12.0).unwrap();
+        p.set_plain(band_param(0, BandField::Q), 1.0).unwrap();
+    }
+    let zero = [0.0_f32; BLOCK];
+    let mut out_l = [0.0_f32; BLOCK];
+    let mut out_r = [0.0_f32; BLOCK];
+    let transport = TransportInfo::default();
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+
+    let mut db_off = [0.0_f64; 1];
+    adapter.plugin().dsp().evaluate_magnitude_db(&[2_000.0], &mut db_off);
+
+    adapter.plugin().params().set_plain(GAIN_Q_INTERACTION_PARAM, 1.0).unwrap();
+    adapter.process_slices(&[&zero[..], &zero[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+    let mut db_on = [0.0_f64; 1];
+    adapter.plugin().dsp().evaluate_magnitude_db(&[2_000.0], &mut db_on);
+    assert!(db_on[0] < db_off[0] - 0.5, "Gain-Q off={} on={}", db_off[0], db_on[0]);
+
+    // Auto threshold adapts to -30 dBFS signal
+    {
+        let p = adapter.plugin().params();
+        p.set_plain(band_param(0, BandField::Gain), 0.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynEnabled), 1.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynThresholdDb), 0.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynRatio), 6.0).unwrap();
+        p.set_plain(band_param(0, BandField::DynAutoThreshold), 1.0).unwrap();
+    }
+    let mut in_l = [0.0_f32; BLOCK];
+    let mut in_r = [0.0_f32; BLOCK];
+    for b in 0..120 {
+        for i in 0..BLOCK {
+            let s = (0.03 * (TAU * 1_000.0 * (b * BLOCK + i) as f64 / SR).sin()) as f32;
+            in_l[i] = s;
+            in_r[i] = s;
+        }
+        adapter.process_slices(&[&in_l[..], &in_r[..]], &mut [&mut out_l[..], &mut out_r[..]], BLOCK, &transport);
+    }
+    assert!(adapter.plugin().dsp().dynamics_readout().0 < -1.0);
+}

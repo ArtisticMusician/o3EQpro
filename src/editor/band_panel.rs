@@ -635,17 +635,33 @@ impl EqEditor {
         if dyn_on {
             let det_r = Rect::new(cx, row_y + 10.0, 6.0, row_h - 16.0);
             let cap_r = Rect::new(det_r.x - 2.5, det_r.y - 11.5, det_r.w + 5.0, 10.0);
-            push_cmd(
+            let auto_thr = self.plain_param(params, band_param(b, BandField::DynAutoThreshold)) >= 0.5;
+            let (cap_clicked, _) = proq_button(
                 ui,
                 false,
-                DrawCmd::FilledRoundedRect {
-                    rect: cap_r,
-                    radius: 2.5,
-                    color: Color::rgba(32, 32, 42, 245),
-                    clip: hud,
-                },
+                "eq_hud_auto_thr",
+                cap_r,
+                auto_thr,
+                Some(Color::rgba(32, 32, 42, 245)),
+                hud,
             );
-            draw_text_centered(ui, false, fonts.semibold, 7.5, cap_r, "A", TEXT_PRIMARY, hud);
+            draw_text_centered(
+                ui,
+                false,
+                fonts.semibold,
+                7.5,
+                cap_r,
+                "A",
+                if auto_thr { ACCENT_GOLD } else { TEXT_PRIMARY },
+                hud,
+            );
+            if cap_clicked {
+                self.commit_instant(
+                    params,
+                    band_param(b, BandField::DynAutoThreshold),
+                    if auto_thr { 0.0 } else { 1.0 },
+                );
+            }
             push_cmd(
                 ui,
                 false,

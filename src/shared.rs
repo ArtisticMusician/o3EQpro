@@ -442,3 +442,44 @@ impl EqClipboard {
         Self::slot().lock().ok().and_then(|g| g.clone())
     }
 }
+
+/// Process-wide remembered UI & workflow preferences across plugin instances.
+#[derive(Debug, Clone, Copy)]
+pub struct UiPreferences {
+    pub gain_q_default: bool,
+    pub preferred_size: (u32, u32),
+    pub fullscreen: bool,
+    pub auto_adjust_range: bool,
+    pub show_param_display: bool,
+    pub show_curve_preview: bool,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            gain_q_default: false,
+            preferred_size: (1060, 580),
+            fullscreen: false,
+            auto_adjust_range: false,
+            show_param_display: true,
+            show_curve_preview: true,
+        }
+    }
+}
+
+impl UiPreferences {
+    fn store() -> &'static Mutex<UiPreferences> {
+        static PREFS: std::sync::OnceLock<Mutex<UiPreferences>> = std::sync::OnceLock::new();
+        PREFS.get_or_init(|| Mutex::new(UiPreferences::default()))
+    }
+
+    pub fn get() -> UiPreferences {
+        Self::store().lock().map(|g| *g).unwrap_or_default()
+    }
+
+    pub fn update(f: impl FnOnce(&mut UiPreferences)) {
+        if let Ok(mut g) = Self::store().lock() {
+            f(&mut g);
+        }
+    }
+}

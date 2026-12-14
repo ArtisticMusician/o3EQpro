@@ -7,8 +7,8 @@ use o3dsp::synthesis::filters::{
 };
 
 use crate::params::{
-    BandField, CHARACTER_MODE_PARAM, EQ_BANDS, LP_RESOLUTION_PARAM, PROCESSING_MODE_PARAM,
-    band_param,
+    BandField, CHARACTER_MODE_PARAM, EQ_BANDS, GAIN_Q_INTERACTION_PARAM, LP_RESOLUTION_PARAM,
+    PROCESSING_MODE_PARAM, band_param,
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +39,7 @@ struct BandApplied {
     trigger_free: bool,
     trigger_low_hz: f32,
     trigger_high_hz: f32,
+    dyn_auto_threshold: bool,
 }
 
 impl BandApplied {
@@ -69,6 +70,7 @@ impl BandApplied {
         trigger_free: false,
         trigger_low_hz: 20.0,
         trigger_high_hz: 20_000.0,
+        dyn_auto_threshold: false,
     };
 }
 
@@ -148,6 +150,7 @@ pub struct EqDsp {
     character: CharacterProcessor,
     processing_mode: ProcessingMode,
     character_mode: CharacterMode,
+    gain_q_interaction: bool,
     mode_initialized: bool,
     has_linear_bands: bool,
     has_spectral_bands: bool,
@@ -190,6 +193,7 @@ impl EqDsp {
             character,
             processing_mode: ProcessingMode::ZeroLatency,
             character_mode: CharacterMode::Clean,
+            gain_q_interaction: false,
             mode_initialized: false,
             has_linear_bands: false,
             has_spectral_bands: false,
@@ -234,11 +238,23 @@ impl EqDsp {
         let lp_res_changed = !self.mode_initialized || lp_res_idx != self.lp_resolution_idx;
         self.lp_resolution_idx = lp_res_idx;
 
-        let audition_changed = self.audition_band != self.last_audition_band;
-        let mut any_changed = mode_changed || char_changed || lp_res_changed || audition_changed;
         let mut linear_needs_rebuild = false;
         let mut any_linear_enabled = false;
         let mut any_dyn_or_spectral = false;
+
+        let gain_q = params.get_plain(GAIN_Q_INTERACTION_PARAM).unwrap_or(0.0) >= 0.5;
+        let gain_q_changed = !self.mode_initialized || gain_q != self.gain_q_interaction;
+        if gain_q_changed {
+            self.gain_q_interaction = gain_q;
+            self.chain.set_gain_q_interaction(gain_q);
+            self.natural_chain.set_gain_q_interaction(gain_q);
+            self.linear_source_chain.set_gain_q_interaction(gain_q);
+            linear_needs_rebuild = true;
+        }
+
+        let audition_changed = self.audition_band != self.last_audition_band;
+        let mut any_changed =
+            mode_changed || char_changed || lp_res_changed || gain_q_changed || audition_changed;
         let prev_has_linear = self.has_linear_bands;
         let prev_eff_res = self.effective_lp_resolution_idx;
         let prev_has_spectral = self.has_spectral_bands;
@@ -343,6 +359,10 @@ impl EqDsp {
             let trigger_high_hz = params
                 .get_plain(band_param(i, BandField::TriggerHighHz))
                 .unwrap_or(20_000.0);
+            let dyn_auto_threshold = params
+                .get_plain(band_param(i, BandField::DynAutoThreshold))
+                .unwrap_or(0.0)
+                >= 0.5;
 
             let is_aud = self.audition_band == Some(i) && enabled && dyn_enabled;
             let was_aud = self.last_audition_band == Some(i);
@@ -395,6 +415,7 @@ impl EqDsp {
                 || dyn_knee_db.to_bits() != applied.dyn_knee_db.to_bits()
                 || dyn_attack_ms.to_bits() != applied.dyn_attack_ms.to_bits()
                 || dyn_release_ms.to_bits() != applied.dyn_release_ms.to_bits()
+                || dyn_auto_threshold != applied.dyn_auto_threshold
                 || trigger_source_changed
                 || trigger_range_changed;
 
@@ -500,6 +521,7 @@ impl EqDsp {
                             release_ms: dyn_release_ms,
                             trigger_source: trig,
                             trigger_range: trig_range,
+                            auto_threshold: dyn_auto_threshold,
                             ..BandDynamics::default()
                         };
                         let _ = band.set_dynamics(dyn_cfg);
@@ -576,6 +598,7 @@ impl EqDsp {
                         tilt_db_per_oct: if spectral_tilt { 3.0 } else { 0.0 },
                         trigger_source: trig,
                         trigger_range: trig_range,
+                        auto_threshold: dyn_auto_threshold,
                     },
                 );
 
@@ -613,6 +636,7 @@ impl EqDsp {
                 trigger_free,
                 trigger_low_hz,
                 trigger_high_hz,
+                dyn_auto_threshold,
             };
         }
 

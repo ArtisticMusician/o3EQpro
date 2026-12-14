@@ -6,11 +6,11 @@ use o3crust::svg::raster::Color;
 
 use crate::params::{
     AUTO_GAIN_PARAM, BYPASS_PARAM, BandField, CHARACTER_MODE_PARAM, CHARACTER_MODE_VARIANTS,
-    LINEAR_PHASE_RES_VARIANTS, LP_RESOLUTION_PARAM, MAX_ACTIVE_BANDS, MONO_PARAM,
-    OUTPUT_GAIN_PARAM, PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM, PROCESSING_MODE_VARIANTS,
-    band_param,
+    GAIN_Q_INTERACTION_PARAM, LINEAR_PHASE_RES_VARIANTS, LP_RESOLUTION_PARAM, MAX_ACTIVE_BANDS,
+    MONO_PARAM, OUTPUT_GAIN_PARAM, PHASE_INVERT_PARAM, PROCESSING_MODE_PARAM,
+    PROCESSING_MODE_VARIANTS, band_param,
 };
-use crate::shared::CollisionSummary;
+use crate::shared::{CollisionSummary, UiPreferences};
 
 use super::sprites::sprites;
 use super::theme::{
@@ -1320,7 +1320,7 @@ impl EqEditor {
             dome_r,
         );
 
-        // Sleek inset bottom 3-icon bar (Ø | A | M)
+        // Sleek inset bottom 4-icon bar (Ø | A | M | Q)
         let bar_inset = Rect::new(dome_r.x + 10.0, dome_r.bottom() - 28.0, dome_r.w - 20.0, 20.0);
         push_cmd(
             ui,
@@ -1343,12 +1343,13 @@ impl EqEditor {
                 clip: dome_r,
             },
         );
-        let bw = bar_inset.w / 3.0;
+        let bw = bar_inset.w / 4.0;
         let by = bar_inset.y;
         let inv_r = Rect::new(bar_inset.x, by, bw, bar_inset.h);
         let ag_r = Rect::new(inv_r.right(), by, bw, bar_inset.h);
         let mono_r = Rect::new(ag_r.right(), by, bw, bar_inset.h);
-        for div_x in [inv_r.right(), ag_r.right()] {
+        let gq_r = Rect::new(mono_r.right(), by, bw, bar_inset.h);
+        for div_x in [inv_r.right(), ag_r.right(), mono_r.right()] {
             push_cmd(
                 ui,
                 true,
@@ -1401,6 +1402,24 @@ impl EqEditor {
         );
         if mono_clicked {
             self.commit_instant(params, MONO_PARAM, if mono_on { 0.0 } else { 1.0 });
+        }
+
+        let gq_on = self.plain_param(params, GAIN_Q_INTERACTION_PARAM) >= 0.5;
+        let (gq_clicked, _) = proq_button(ui, true, "eq_out_gain_q", gq_r, gq_on, Some(Color::rgba(0, 0, 0, 0)), dome_r);
+        draw_text_centered(
+            ui,
+            true,
+            fonts.semibold,
+            10.5,
+            gq_r,
+            "Q",
+            if gq_on { ACCENT_GOLD } else { TEXT_MUTED },
+            dome_r,
+        );
+        if gq_clicked {
+            let next = !gq_on;
+            self.commit_instant(params, GAIN_Q_INTERACTION_PARAM, if next { 1.0 } else { 0.0 });
+            UiPreferences::update(|p| p.gain_q_default = next);
         }
     }
 }

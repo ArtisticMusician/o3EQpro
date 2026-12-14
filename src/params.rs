@@ -6,8 +6,8 @@ use o3crust::params::{
 
 pub const EQ_BANDS: usize = 32;
 pub const MAX_ACTIVE_BANDS: usize = 24;
-pub const PARAMS_PER_BAND: usize = 25;
-pub const GLOBAL_PARAM_COUNT: usize = 9;
+pub const PARAMS_PER_BAND: usize = 26;
+pub const GLOBAL_PARAM_COUNT: usize = 10;
 
 pub const BAND_SHAPE_VARIANTS: &[&str] = &[
     "Bell",
@@ -337,6 +337,16 @@ const BAND_TEMPLATE: &[ParamTemplate] = &[
         SmoothingStyle::None,
         LimitsFlags::AUTOMATABLE,
     ),
+    ParamTemplate::new(
+        "dyn_auto_threshold",
+        "Dyn Auto Threshold",
+        "AutoThr",
+        "",
+        ParamRange::Bool,
+        0.0,
+        SmoothingStyle::None,
+        LimitsFlags::AUTOMATABLE,
+    ),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -367,6 +377,7 @@ pub enum BandField {
     TriggerFree = 22,
     TriggerLowHz = 23,
     TriggerHighHz = 24,
+    DynAutoThreshold = 25,
 }
 
 #[inline]
@@ -384,6 +395,7 @@ pub const MONO_PARAM: usize = PHASE_INVERT_PARAM + 1;
 pub const PROCESSING_MODE_PARAM: usize = MONO_PARAM + 1;
 pub const CHARACTER_MODE_PARAM: usize = PROCESSING_MODE_PARAM + 1;
 pub const LP_RESOLUTION_PARAM: usize = CHARACTER_MODE_PARAM + 1;
+pub const GAIN_Q_INTERACTION_PARAM: usize = LP_RESOLUTION_PARAM + 1;
 
 static EQ_PARAM_INFOS: OnceLock<&'static [LimitsInfo]> = OnceLock::new();
 
@@ -510,6 +522,16 @@ pub fn eq_param_infos() -> &'static [LimitsInfo] {
             1.0,
             SmoothingStyle::None,
             LimitsFlags::AUTOMATABLE.union(LimitsFlags::STEPPED),
+        ));
+        infos.push(LimitsInfo::new(
+            "gain_q_interaction",
+            "Gain-Q Interaction",
+            "GainQ",
+            "",
+            ParamRange::Bool,
+            0.0,
+            SmoothingStyle::None,
+            LimitsFlags::AUTOMATABLE,
         ));
 
         Box::leak(infos.into_boxed_slice())
